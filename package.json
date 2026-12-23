@@ -1,0 +1,18 @@
+{
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "vibeconnect",
+  "private": true,
+  "scripts": {
+    "check": "node --check server.js && node --check public/app.js && node --check cloudflare/worker.js",
+    "dev": "node --watch server.js",
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "cf:dev": "npx wrangler dev",
+    "cf:deploy": "npx wrangler deploy",
+    "cf:migrate": "npx wrangler d1 migrations apply vibeconnect --remote"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

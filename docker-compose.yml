@@ -1,0 +1,37 @@
+# Produção/beta: app + Caddy (HTTPS automático) + Coturn (TURN p/ chamadas)
+# Antes: cp .env.example .env e preencha DOMAIN, ADMIN_EMAIL e TURN_* (ver DEPLOYMENT.md)
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - INVITE_ONLY=${INVITE_ONLY:-1}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-}
+      - TURN_URLS=${TURN_URLS:-}
+      - TURN_USERNAME=${TURN_USERNAME:-}
+      - TURN_SECRET=${TURN_SECRET:-}
+    volumes:
+      - vibe-data:/app/data
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      - DOMAIN=${DOMAIN:?defina DOMAIN no .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on: [app]
+  coturn:
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      -n --log-file=stdout --realm=${DOMAIN:-vibeconnect.local}
+      --use-auth-secret --static-auth-secret=${TURN_SECRET:?defina TURN_SECRET forte no .env}
+      --listening-port=3478 --min-port=49152 --max-port=65535
+      --fingerprint --lt-cred-mech --no-multicast-peers
+volumes:
+  vibe-data:
+  caddy-data:

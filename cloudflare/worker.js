@@ -1,0 +1,525 @@
+// VibeConnect — Cloudflare Worker (API) + D1 + Static Assets + Realtime TURN
+// Mesmas regras da versão VPS (server.js): 18+, termos, beta por convite,
+// chat/chamada só após curtida mútua, bloqueio bilateral, idempotência.
+// Tempo real no beta: polling curto no cliente (chat/chamada/notificações);
+// Durable Objects/WebSocket é a evolução registrada no roadmap.
+const TERMS_VERSION = '2026-12-23-v1';
+const now = () => new Date().toISOString();
+const uid = () => crypto.randomUUID();
+const enc = new TextEncoder();
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function sha256(s) {
+  const h = await crypto.subtle.digest('SHA-256', enc.encode(s));
+  return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return `pbkdf2$100000$${b64(salt)}$${b64(bits)}`;
+}
+async function verifyPassword(password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 4) return false;
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: unb64(parts[2]), iterations: Number(parts[1]), hash: 'SHA-256' }, key, 256);
+  const a = b64(bits), b = parts[3];
+  if (a.length !== b.length) return false;
+  let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+const json = (obj, status = 200, headers = {}) => new Response(JSON.stringify(obj),
+  { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers } });
+const err = (status, message) => json({ error: message }, status);
+const rate = new Map();
+function rateLimited(key, max) {
+  const t = Date.now(), arr = (rate.get(key) || []).filter(x => t - x < 60000);
+  arr.push(t); rate.set(key, arr); return arr.length > max;
+}
+let turnCache = null; // { iceServers, expires }
+async function turnIceServers(env) {
+  const base = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }];
+  if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) return { iceServers: base, turnConfigured: false };
+  if (turnCache && turnCache.expires > Date.now()) return { iceServers: turnCache.iceServers, turnConfigured: true };
+  try {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate`, {
+      method: 'POST', headers: { authorization: `Bearer ${env.TURN_API_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ ttl: 3600 }) });
+    if (!r.ok) return { iceServers: base, turnConfigured: false };
+    const data = await r.json();
+    const servers = data.iceServers || data.result?.iceServers || [];
+    const list = Array.isArray(servers) ? servers : [servers];
+    turnCache = { iceServers: [...base, ...list], expires: Date.now() + 50 * 60000 };
+    return { iceServers: turnCache.iceServers, turnConfigured: true };
+  } catch { return { iceServers: base, turnConfigured: false }; }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url), p = url.pathname, m = request.method;
+    if (!p.startsWith('/api/')) return env.ASSETS.fetch(request);
+    const db = env.DB;
+    const first = (sql, ...a) => db.prepare(sql).bind(...a).first();
+    const all = async (sql, ...a) => (await db.prepare(sql).bind(...a).all()).results;
+    const run = (sql, ...a) => db.prepare(sql).bind(...a).run();
+    try {
+      const ip = request.headers.get('cf-connecting-ip') || 'local';
+      if (rateLimited(ip + p.split('/')[2], p.includes('/auth/') ? 30 : 300)) return err(429, 'Muitas tentativas. Aguarde um minuto.');
+      if (m !== 'GET' && request.headers.get('x-vibeconnect') !== '1') return err(403, 'Requisição inválida.');
+      let body = {};
+      if (m !== 'GET') {
+        const text = await request.text();
+        if (text.length > 900000) return err(413, 'Dados grandes demais.');
+        body = text ? JSON.parse(text) : {};
+      }
+      const cookies = Object.fromEntries((request.headers.get('cookie') || '').split(';')
+        .map(s => s.trim().split('=').map(decodeURIComponent)).filter(a => a[0]));
+      const currentUser = async () => {
+        if (!cookies.vc_session) return null;
+        return first(`SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id
+          WHERE s.token_hash=? AND s.expires_at>?`, await sha256(cookies.vc_session), now());
+      };
+      const profileOf = idv => first('SELECT p.*,u.last_seen_at FROM profiles p JOIN users u ON u.id=p.user_id WHERE p.user_id=?', idv);
+      const blockedEither = async (a, b) => !!(await first(
+        'SELECT 1 x FROM blocks WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)', a, b, b, a));
+      const mutual = async (a, b) => !!(await first('SELECT 1 x FROM likes WHERE from_id=? AND to_id=?', a, b))
+        && !!(await first('SELECT 1 x FROM likes WHERE from_id=? AND to_id=?', b, a));
+      async function publicProfile(row, viewerId) {
+        if (!row) return null;
+        const liked = viewerId ? !!(await first('SELECT 1 x FROM likes WHERE from_id=? AND to_id=?', viewerId, row.user_id)) : false;
+        const likesMe = viewerId ? !!(await first('SELECT 1 x FROM likes WHERE from_id=? AND to_id=?', row.user_id, viewerId)) : false;
+        const fav = viewerId ? !!(await first('SELECT 1 x FROM favorites WHERE from_id=? AND to_id=?', viewerId, row.user_id)) : false;
+        return { id: row.user_id, displayName: row.display_name, bio: row.bio, city: row.city, state: row.state,
+          language: row.language, interests: JSON.parse(row.interests || '[]'), availability: row.availability,
+          visible: !!row.visible, discoveryOptIn: !!row.discovery_opt_in, avatar: row.avatar_data || null,
+          online: !!(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) < 180000),
+          liked, likesMe, mutual: liked && likesMe, favorite: fav };
+      }
+      const notify = (userId, type, title, text, data = {}) =>
+        run('INSERT INTO notifications VALUES(?,?,?,?,?,?,NULL,?)', uid(), userId, type, title, text, JSON.stringify(data), now());
+      async function startSession(userId, status) {
+        const token = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, '0')).join('');
+        await run('INSERT INTO sessions VALUES(?,?,?)', await sha256(token), userId,
+          new Date(Date.now() + 30 * 86400e3).toISOString());
+        const u = await first('SELECT * FROM users WHERE id=?', userId);
+        return json({ id: userId, email: u.email, role: u.role, profile: await publicProfile(await profileOf(userId), userId) },
+          status, { 'set-cookie': `vc_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}; Secure` });
+      }
+      const pubCall = (c, viewer) => ({ id: c.id, kind: c.kind, status: c.status, generation: c.generation,
+        outgoing: c.caller_id === viewer, peerId: c.caller_id === viewer ? c.callee_id : c.caller_id,
+        createdAt: c.created_at, answeredAt: c.answered_at, endedAt: c.ended_at, endReason: c.end_reason });
+      async function expireCalls() {
+        await run("UPDATE calls SET status='missed',ended_at=?,end_reason='expired' WHERE status='ringing' AND expires_at<?", now(), now());
+      }
+      async function convFor(a, b, create = false) {
+        const [lo, hi] = [a, b].sort();
+        let c = await first('SELECT * FROM conversations WHERE user_low=? AND user_high=?', lo, hi);
+        if (!c && create) {
+          c = { id: uid(), user_low: lo, user_high: hi, created_at: now(), last_message_at: null };
+          await run('INSERT INTO conversations VALUES(?,?,?,?,NULL)', c.id, lo, hi, c.created_at);
+        }
+        return c;
+      }
+
+      if (p === '/api/health' && m === 'GET') return json({ ok: true, app: 'VibeConnect', runtime: 'cloudflare-workers',
+        version: '0.2.0', time: now(), turnConfigured: !!(env.TURN_KEY_ID && env.TURN_API_TOKEN),
+        inviteOnly: env.INVITE_ONLY === '1', termsVersion: TERMS_VERSION });
+      if (p === '/api/config' && m === 'GET') {
+        const me0 = await currentUser();
+        const turn = me0 ? await turnIceServers(env) : { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }], turnConfigured: false };
+        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', ...turn });
+      }
+      // ---------- AUTH ----------
+      if (p === '/api/auth/register' && m === 'POST') {
+        const email = String(body.email || '').trim().toLowerCase(), pass = String(body.password || '');
+        const name = String(body.displayName || '').trim();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return err(400, 'E-mail inválido.');
+        if (pass.length < 8) return err(400, 'A senha precisa de pelo menos 8 caracteres.');
+        if (name.length < 2 || name.length > 60) return err(400, 'Informe um nome de exibição válido.');
+        if (body.adult !== true) return err(400, 'O VibeConnect é apenas para maiores de 18 anos.');
+        if (body.terms !== true) return err(400, 'Aceite os Termos e a Política de Privacidade.');
+        if (await first('SELECT 1 x FROM users WHERE email=?', email)) return err(409, 'Este e-mail já tem conta. Faça login.');
+        let invite = null;
+        const bootstrapAdmin = env.ADMIN_EMAIL && email === String(env.ADMIN_EMAIL).toLowerCase()
+          && !(await first('SELECT 1 x FROM users LIMIT 1'));
+        if (env.INVITE_ONLY === '1' && !bootstrapAdmin) {
+          const code = String(body.inviteCode || '').trim().toUpperCase();
+          invite = code && await first('SELECT * FROM invites WHERE code_hash=? AND revoked_at IS NULL', await sha256(code));
+          if (!invite || invite.uses >= invite.max_uses || (invite.expires_at && invite.expires_at < now()))
+            return err(403, 'O VibeConnect está em beta fechado: você precisa de um código de convite válido.');
+        }
+        const idv = uid();
+        const role = env.ADMIN_EMAIL && email === String(env.ADMIN_EMAIL).toLowerCase() ? 'admin' : 'user';
+        await run('INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?,?)', idv, email, await hashPassword(pass), '',
+          role, 'active', now(), TERMS_VERSION, now(), now(), now());
+        const interests = Array.isArray(body.interests) ? body.interests.map(String).slice(0, 12) : [];
+        await run(`INSERT INTO profiles(user_id,display_name,bio,city,state,language,interests,availability,visible,discovery_opt_in,avatar_data,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?)`, idv, name, '', String(body.city || '').slice(0, 60),
+          String(body.state || '').slice(0, 30), 'pt-BR', JSON.stringify(interests), 'available', 1,
+          body.discoveryOptIn === false ? 0 : 1, now());
+        if (invite) await run('UPDATE invites SET uses=uses+1 WHERE id=?', invite.id);
+        return startSession(idv, 201);
+      }
+      if (p === '/api/auth/login' && m === 'POST') {
+        const u = await first('SELECT * FROM users WHERE email=?', String(body.email || '').trim().toLowerCase());
+        if (!u || !(await verifyPassword(String(body.password || ''), u.pass))) return err(401, 'E-mail ou senha incorretos.');
+        if (u.status !== 'active') return err(403, 'Conta suspensa. Fale com o suporte.');
+        return startSession(u.id, 200);
+      }
+      if (p === '/api/auth/logout' && m === 'POST') {
+        if (cookies.vc_session) await run('DELETE FROM sessions WHERE token_hash=?', await sha256(cookies.vc_session));
+        return json({ ok: true }, 200, { 'set-cookie': 'vc_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure' });
+      }
+      if (p === '/api/auth/forgot' && m === 'POST') {
+        // Sem e-mail transacional no beta: recuperação é pelo admin (senha temporária).
+        return json({ ok: true, message: 'No beta fechado, peça uma senha temporária para quem te convidou (admin).' });
+      }
+      if (p === '/api/auth/reset' && m === 'POST') {
+        const r = await first('SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?',
+          await sha256(String(body.token || '')), now());
+        if (!r) return err(400, 'Link inválido ou expirado.');
+        if (String(body.password || '').length < 8) return err(400, 'A senha precisa de pelo menos 8 caracteres.');
+        await run('UPDATE users SET pass=? WHERE id=?', await hashPassword(body.password), r.user_id);
+        await run('UPDATE password_resets SET used_at=? WHERE token_hash=?', now(), await sha256(String(body.token)));
+        await run('DELETE FROM sessions WHERE user_id=?', r.user_id);
+        return json({ ok: true });
+      }
+      const me = await currentUser();
+      if (!me) return err(401, 'Faça login para continuar.');
+      if (me.status !== 'active') return err(403, 'Conta suspensa. Fale com o suporte.');
+      if (!me.adult_at || me.terms_version !== TERMS_VERSION) return err(403, 'Confirme maioridade e aceite os termos atuais.');
+      await run('UPDATE users SET last_seen_at=? WHERE id=?', now(), me.id);
+
+      if (p === '/api/me' && m === 'GET')
+        return json({ id: me.id, email: me.email, role: me.role, profile: await publicProfile(await profileOf(me.id), me.id) });
+      if (p === '/api/me' && m === 'PUT') {
+        const cur = await profileOf(me.id);
+        const interests = Array.isArray(body.interests) ? body.interests.map(s => String(s).slice(0, 30)).slice(0, 12) : JSON.parse(cur.interests);
+        let avatar = cur.avatar_data;
+        if (body.avatar !== undefined) {
+          if (body.avatar === null || body.avatar === '') avatar = null;
+          else if (typeof body.avatar === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(body.avatar) && body.avatar.length < 700000) avatar = body.avatar;
+          else return err(400, 'Foto inválida: use PNG/JPG/WebP de até ~500 KB.');
+        }
+        await run(`UPDATE profiles SET display_name=?,bio=?,city=?,state=?,language=?,interests=?,availability=?,visible=?,discovery_opt_in=?,avatar_data=?,updated_at=? WHERE user_id=?`,
+          String(body.displayName || cur.display_name).slice(0, 60), String(body.bio ?? cur.bio).slice(0, 500),
+          String(body.city ?? cur.city).slice(0, 60), String(body.state ?? cur.state).slice(0, 30),
+          String(body.language || cur.language).slice(0, 20), JSON.stringify(interests),
+          ['available', 'busy', 'away'].includes(body.availability) ? body.availability : cur.availability,
+          body.visible === undefined ? cur.visible : (body.visible ? 1 : 0),
+          body.discoveryOptIn === undefined ? cur.discovery_opt_in : (body.discoveryOptIn ? 1 : 0), avatar, now(), me.id);
+        return json({ profile: await publicProfile(await profileOf(me.id), me.id) });
+      }
+      if (p === '/api/me/password' && m === 'POST') {
+        if (!(await verifyPassword(String(body.current || ''), me.pass))) return err(401, 'Senha atual incorreta.');
+        if (String(body.next || '').length < 8) return err(400, 'A nova senha precisa de pelo menos 8 caracteres.');
+        await run('UPDATE users SET pass=? WHERE id=?', await hashPassword(body.next), me.id);
+        return json({ ok: true });
+      }
+      if (p === '/api/me' && m === 'DELETE') {
+        if (!(await verifyPassword(String(body.password || ''), me.pass))) return err(401, 'Confirme sua senha para excluir a conta.');
+        for (const t of ['likes', 'favorites', 'blocks']) await run(`DELETE FROM ${t} WHERE from_id=? OR to_id=?`, me.id, me.id);
+        await run('DELETE FROM messages WHERE sender_id=?', me.id);
+        await run('DELETE FROM conversations WHERE user_low=? OR user_high=?', me.id, me.id);
+        await run('DELETE FROM notifications WHERE user_id=?', me.id);
+        await run('DELETE FROM sessions WHERE user_id=?', me.id);
+        await run('DELETE FROM profiles WHERE user_id=?', me.id);
+        await run('DELETE FROM users WHERE id=?', me.id);
+        return json({ ok: true }, 200, { 'set-cookie': 'vc_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure' });
+      }
+      // ---------- DISCOVERY / SOCIAL ----------
+      if (p === '/api/discovery' && m === 'GET') {
+        const q = (url.searchParams.get('q') || '').toLowerCase(), interest = (url.searchParams.get('interest') || '').toLowerCase();
+        const city = (url.searchParams.get('city') || '').toLowerCase(), avail = url.searchParams.get('availability') || '';
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1)), per = 20;
+        let rows = await all(`SELECT p.*,u.last_seen_at FROM profiles p JOIN users u ON u.id=p.user_id
+          WHERE p.user_id<>? AND p.visible=1 AND p.discovery_opt_in=1 AND u.status='active' AND u.adult_at IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.from_id=? AND b.to_id=p.user_id) OR (b.from_id=p.user_id AND b.to_id=?))
+          ORDER BY u.last_seen_at DESC LIMIT 500`, me.id, me.id, me.id);
+        const myInterests = JSON.parse((await profileOf(me.id)).interests || '[]').map(s => s.toLowerCase());
+        rows = rows.filter(r => (!q || (r.display_name + ' ' + r.bio + ' ' + r.city).toLowerCase().includes(q))
+          && (!interest || JSON.parse(r.interests).some(i => i.toLowerCase().includes(interest)))
+          && (!city || r.city.toLowerCase().includes(city)) && (!avail || r.availability === avail));
+        rows.sort((a, b) => JSON.parse(b.interests).filter(i => myInterests.includes(i.toLowerCase())).length
+          - JSON.parse(a.interests).filter(i => myInterests.includes(i.toLowerCase())).length);
+        const people = [];
+        for (const r of rows.slice((page - 1) * per, page * per)) people.push(await publicProfile(r, me.id));
+        return json({ page, total: rows.length, people });
+      }
+      const social = p.match(/^\/api\/people\/([\w-]+)\/(like|favorite|block|report)$/);
+      if (social && m === 'POST') {
+        const [, target, action] = social;
+        if (target === me.id) return err(400, 'Você não pode fazer isso consigo mesmo.');
+        const targetProfile = await profileOf(target);
+        if (!targetProfile) return err(404, 'Pessoa não encontrada.');
+        if (action === 'report') {
+          const reason = String(body.reason || '').slice(0, 80);
+          if (!reason) return err(400, 'Informe o motivo da denúncia.');
+          await run('INSERT INTO reports(id,reporter_id,reported_id,reason,details,created_at) VALUES(?,?,?,?,?,?)',
+            uid(), me.id, target, reason, String(body.details || '').slice(0, 1000), now());
+          return json({ ok: true, message: 'Denúncia registrada. Nossa moderação vai analisar.' }, 201);
+        }
+        if (action !== 'block' && await blockedEither(me.id, target)) return err(403, 'Interação indisponível (bloqueio ativo).');
+        if ((action === 'like' || action === 'favorite') && body.active !== false
+          && (!targetProfile.visible || !targetProfile.discovery_opt_in))
+          return err(403, 'Perfil indisponível para interação.');
+        const table = { like: 'likes', favorite: 'favorites', block: 'blocks' }[action];
+        if (body.active === false) {
+          await run(`DELETE FROM ${table} WHERE from_id=? AND to_id=?`, me.id, target);
+          return json({ ok: true, active: false });
+        }
+        await run(`INSERT OR IGNORE INTO ${table} VALUES(?,?,?)`, me.id, target, now());
+        if (action === 'like') {
+          const myName = (await profileOf(me.id)).display_name;
+          if (await mutual(me.id, target)) {
+            await convFor(me.id, target, true);
+            await notify(target, 'connection', 'Nova conexão 💜', `${myName} e você se curtiram. Já podem conversar!`, { userId: me.id });
+            await notify(me.id, 'connection', 'Nova conexão 💜', `Você e ${targetProfile.display_name} se curtiram. Já podem conversar!`, { userId: target });
+          } else await notify(target, 'like', 'Alguém curtiu você', `${myName} curtiu seu perfil.`, { userId: me.id });
+        }
+        if (action === 'block') await run(`UPDATE calls SET status='ended',ended_at=?,end_reason='blocked'
+          WHERE status IN('ringing','accepted','connecting','connected')
+          AND ((caller_id=? AND callee_id=?) OR (caller_id=? AND callee_id=?))`, now(), me.id, target, target, me.id);
+        return json({ ok: true, active: true, mutual: action === 'like' ? await mutual(me.id, target) : undefined });
+      }
+      if (p === '/api/connections' && m === 'GET') {
+        const rows = await all(`SELECT p.*,u.last_seen_at FROM profiles p JOIN users u ON u.id=p.user_id
+          WHERE EXISTS(SELECT 1 FROM likes a WHERE a.from_id=? AND a.to_id=p.user_id)
+          AND EXISTS(SELECT 1 FROM likes b WHERE b.from_id=p.user_id AND b.to_id=?)
+          AND NOT EXISTS(SELECT 1 FROM blocks bl WHERE (bl.from_id=? AND bl.to_id=p.user_id) OR (bl.from_id=p.user_id AND bl.to_id=?))`,
+          me.id, me.id, me.id, me.id);
+        const connections = []; for (const r of rows) connections.push(await publicProfile(r, me.id));
+        const favRows = await all('SELECT to_id FROM favorites WHERE from_id=?', me.id);
+        const favorites = [];
+        for (const r of favRows) { const pr = await profileOf(r.to_id);
+          if (pr && pr.visible && pr.discovery_opt_in && !(await blockedEither(me.id, r.to_id))) favorites.push(await publicProfile(pr, me.id)); }
+        const blockedRows = await all('SELECT to_id FROM blocks WHERE from_id=?', me.id);
+        const blocked = [];
+        for (const r of blockedRows) { const pr = await profileOf(r.to_id);
+          if (pr) blocked.push({ id: r.to_id, displayName: pr.display_name, bio: '', city: '', state: '', language: 'pt-BR',
+            interests: [], availability: 'away', visible: false, discoveryOptIn: false, avatar: null, online: false,
+            liked: false, likesMe: false, mutual: false, favorite: false }); }
+        return json({ connections, favorites, blocked });
+      }
+      // ---------- CHAT ----------
+      if (p === '/api/conversations' && m === 'GET') {
+        const rows = await all('SELECT * FROM conversations WHERE user_low=? OR user_high=? ORDER BY COALESCE(last_message_at,created_at) DESC', me.id, me.id);
+        const conversations = [];
+        for (const c of rows) {
+          const other = c.user_low === me.id ? c.user_high : c.user_low;
+          if (await blockedEither(me.id, other)) continue;
+          const person = await publicProfile(await profileOf(other), me.id);
+          if (!person) continue;
+          const last = await first('SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1', c.id);
+          const unread = (await first('SELECT COUNT(*) n FROM messages WHERE conversation_id=? AND sender_id<>? AND read_at IS NULL', c.id, me.id)).n;
+          conversations.push({ id: c.id, person, unread,
+            lastMessage: last ? { body: last.body, at: last.created_at, mine: last.sender_id === me.id } : null });
+        }
+        return json({ conversations });
+      }
+      const chatMatch = p.match(/^\/api\/conversations\/([\w-]+)\/(messages|read|typing)$/);
+      if (chatMatch) {
+        const [, cid, action] = chatMatch;
+        const c = await first('SELECT * FROM conversations WHERE id=? AND (user_low=? OR user_high=?)', cid, me.id, me.id);
+        if (!c) return err(404, 'Conversa não encontrada.');
+        const other = c.user_low === me.id ? c.user_high : c.user_low;
+        if (action === 'messages' && m === 'GET') {
+          const before = url.searchParams.get('before') || '9999';
+          const rows = (await all('SELECT * FROM messages WHERE conversation_id=? AND created_at<? ORDER BY created_at DESC LIMIT 50', cid, before)).reverse();
+          const typingRow = await first('SELECT 1 x FROM typing WHERE conversation_id=? AND user_id=? AND expires_at>?', cid, other, now());
+          return json({ typing: !!typingRow,
+            messages: rows.map(r => ({ id: r.id, mine: r.sender_id === me.id, body: r.body, at: r.created_at, readAt: r.read_at })) });
+        }
+        if (await blockedEither(me.id, other)) return err(403, 'Conversa indisponível (bloqueio ativo).');
+        if (action === 'messages' && m === 'POST') {
+          const text = String(body.body || '').trim(), nonce = String(body.nonce || uid()).slice(0, 80);
+          if (!text || text.length > 2000) return err(400, 'Mensagem vazia ou longa demais (máx. 2000 caracteres).');
+          const existing = await first('SELECT * FROM messages WHERE sender_id=? AND nonce=?', me.id, nonce);
+          if (existing) return json({ message: { id: existing.id, mine: true, body: existing.body, at: existing.created_at }, deduplicated: true });
+          const msg = { id: uid(), at: now() };
+          await run('INSERT INTO messages VALUES(?,?,?,?,?,?,NULL)', msg.id, cid, me.id, text, nonce, msg.at);
+          await run('UPDATE conversations SET last_message_at=? WHERE id=?', msg.at, cid);
+          await notify(other, 'message', (await profileOf(me.id)).display_name, 'Você recebeu uma nova mensagem.', { conversationId: cid });
+          return json({ message: { id: msg.id, mine: true, body: text, at: msg.at } }, 201);
+        }
+        if (action === 'read' && m === 'POST') {
+          await run('UPDATE messages SET read_at=? WHERE conversation_id=? AND sender_id<>? AND read_at IS NULL', now(), cid, me.id);
+          return json({ ok: true });
+        }
+        if (action === 'typing' && m === 'POST') {
+          await run('INSERT OR REPLACE INTO typing VALUES(?,?,?)', cid, me.id, new Date(Date.now() + 4000).toISOString());
+          return json({ ok: true });
+        }
+      }
+      // ---------- CALLS ----------
+      if (p === '/api/calls' && m === 'POST') {
+        await expireCalls();
+        const target = String(body.to || ''), kind = body.kind === 'video' ? 'video' : 'audio';
+        if (!(await profileOf(target)) || target === me.id) return err(404, 'Pessoa não encontrada.');
+        if (await blockedEither(me.id, target)) return err(403, 'Chamada indisponível (bloqueio ativo).');
+        if (!(await mutual(me.id, target))) return err(403, 'Vocês precisam se curtir mutuamente antes de chamar.');
+        const busy = await first(`SELECT 1 x FROM calls WHERE status IN('ringing','accepted','connecting','connected')
+          AND (caller_id IN(?,?) OR callee_id IN(?,?))`, me.id, target, me.id, target);
+        if (busy) return err(409, 'Um de vocês já está em chamada.');
+        const call = { id: uid(), caller_id: me.id, callee_id: target, kind, status: 'ringing', generation: 1,
+          created_at: now(), expires_at: new Date(Date.now() + 45000).toISOString() };
+        await run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)',
+          call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at);
+        await notify(target, 'call', 'Chamada recebida',
+          `${(await profileOf(me.id)).display_name} está te chamando (${kind === 'video' ? 'vídeo' : 'voz'}).`, { callId: call.id });
+        return json({ call: pubCall(call, me.id) }, 201);
+      }
+      if (p === '/api/calls/history' && m === 'GET') {
+        await expireCalls();
+        const rows = await all('SELECT * FROM calls WHERE caller_id=? OR callee_id=? ORDER BY created_at DESC LIMIT 50', me.id, me.id);
+        const calls = [];
+        for (const c of rows) calls.push({ ...pubCall(c, me.id),
+          person: await publicProfile(await profileOf(c.caller_id === me.id ? c.callee_id : c.caller_id), me.id),
+          durationSec: c.answered_at && c.ended_at ? Math.max(0, Math.round((Date.parse(c.ended_at) - Date.parse(c.answered_at)) / 1000)) : 0 });
+        return json({ calls });
+      }
+      if (p === '/api/calls/pending' && m === 'GET') {
+        await expireCalls();
+        const c = await first("SELECT * FROM calls WHERE callee_id=? AND status='ringing' ORDER BY created_at DESC LIMIT 1", me.id);
+        return json({ call: c ? { ...pubCall(c, me.id), from: await publicProfile(await profileOf(c.caller_id), me.id) } : null });
+      }
+      if (p === '/api/calls/connected' && m === 'POST') {
+        const c = await first('SELECT * FROM calls WHERE id=? AND (caller_id=? OR callee_id=?)', String(body.callId || ''), me.id, me.id);
+        if (!c) return err(404, 'Chamada não encontrada.');
+        if (['accepted', 'connecting'].includes(c.status)) await run("UPDATE calls SET status='connected' WHERE id=?", c.id);
+        return json({ ok: true });
+      }
+      const callMatch = p.match(/^\/api\/calls\/([\w-]+)\/(accept|reject|cancel|end|signals)$/);
+      if (callMatch) {
+        const [, cid, action] = callMatch;
+        const c = await first('SELECT * FROM calls WHERE id=? AND (caller_id=? OR callee_id=?)', cid, me.id, me.id);
+        if (!c) return err(404, 'Chamada não encontrada.');
+        const other = c.caller_id === me.id ? c.callee_id : c.caller_id;
+        if (action === 'signals' && m === 'GET') {
+          const after = Number(url.searchParams.get('after') || 0);
+          const rows = await all('SELECT * FROM call_signals WHERE call_id=? AND sender_id<>? AND id>? ORDER BY id LIMIT 100', cid, me.id, after);
+          return json({ call: pubCall(c, me.id),
+            signals: rows.map(r => ({ seq: r.id, type: r.type, payload: JSON.parse(r.payload), generation: r.generation, at: r.created_at })) });
+        }
+        if (action === 'signals' && m === 'POST') {
+          if (['ended', 'rejected', 'missed', 'cancelled'].includes(c.status)) return err(409, 'Chamada já encerrada.');
+          if (await blockedEither(me.id, other)) return err(403, 'Chamada indisponível (bloqueio ativo).');
+          const type = String(body.type || '');
+          if (!['offer', 'answer', 'ice', 'restart', 'bye'].includes(type)) return err(400, 'Tipo de sinal inválido.');
+          const gen = Number(body.generation || c.generation);
+          if (gen < c.generation) return err(409, 'Sinal obsoleto (geração antiga).');
+          const payload = JSON.stringify(body.payload ?? null);
+          if (payload.length > 60000) return err(413, 'Sinal grande demais.');
+          const clientId = String(body.clientId || uid()).slice(0, 80);
+          const dup = await first('SELECT id FROM call_signals WHERE sender_id=? AND client_id=?', me.id, clientId);
+          if (dup) return json({ ok: true, seq: dup.id, deduplicated: true });
+          if (gen > c.generation) await run('UPDATE calls SET generation=? WHERE id=?', gen, cid);
+          const info = await run('INSERT INTO call_signals(call_id,sender_id,type,payload,generation,client_id,created_at) VALUES(?,?,?,?,?,?,?)',
+            cid, me.id, type, payload, gen, clientId, now());
+          return json({ ok: true, seq: info.meta?.last_row_id ?? null }, 201);
+        }
+        if (m !== 'POST') return err(405, 'Método não permitido');
+        const transitions = { accept: { from: ['ringing'], to: 'accepted', who: 'callee' },
+          reject: { from: ['ringing'], to: 'rejected', who: 'callee' },
+          cancel: { from: ['ringing'], to: 'cancelled', who: 'caller' },
+          end: { from: ['ringing', 'accepted', 'connecting', 'connected'], to: 'ended', who: 'any' } };
+        const t = transitions[action];
+        if (t.who === 'callee' && c.callee_id !== me.id) return err(403, 'Só quem recebe pode fazer isso.');
+        if (t.who === 'caller' && c.caller_id !== me.id) return err(403, 'Só quem chamou pode cancelar.');
+        if (c.status === t.to) return json({ call: pubCall(c, me.id), deduplicated: true });
+        if (!t.from.includes(c.status)) return err(409, `Chamada está "${c.status}" e não pode ir para "${t.to}".`);
+        await run(`UPDATE calls SET status=?,answered_at=CASE WHEN ?='accepted' THEN ? ELSE answered_at END,
+          ended_at=CASE WHEN ? IN('rejected','cancelled','ended') THEN ? ELSE ended_at END,end_reason=? WHERE id=?`,
+          t.to, t.to, now(), t.to, now(), action, cid);
+        return json({ call: pubCall(await first('SELECT * FROM calls WHERE id=?', cid), me.id) });
+      }
+      // ---------- NOTIFICATIONS ----------
+      if (p === '/api/notifications' && m === 'GET') {
+        const rows = await all('SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 50', me.id);
+        const unread = (await first('SELECT COUNT(*) n FROM notifications WHERE user_id=? AND read_at IS NULL', me.id)).n;
+        return json({ unread, notifications: rows.map(r => ({ id: r.id, type: r.type, title: r.title, body: r.body,
+          data: JSON.parse(r.data || '{}'), read: !!r.read_at, at: r.created_at })) });
+      }
+      if (p === '/api/notifications/read' && m === 'POST') {
+        await run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL', now(), me.id);
+        return json({ ok: true });
+      }
+      // ---------- ADMIN ----------
+      if (p.startsWith('/api/admin/')) {
+        if (!['admin', 'moderator'].includes(me.role)) return err(403, 'Acesso administrativo negado.');
+        if (p === '/api/admin/overview' && m === 'GET') {
+          const n = async q => (await first(q)).n;
+          return json({ users: await n('SELECT COUNT(*) n FROM users'),
+            activeUsers: await n("SELECT COUNT(*) n FROM users WHERE status='active'"),
+            messages: await n('SELECT COUNT(*) n FROM messages'), calls: await n('SELECT COUNT(*) n FROM calls'),
+            openReports: await n("SELECT COUNT(*) n FROM reports WHERE status='open'") });
+        }
+        if (p === '/api/admin/reports' && m === 'GET') {
+          const rows = await all('SELECT * FROM reports ORDER BY created_at DESC LIMIT 100');
+          const reports = [];
+          for (const r of rows) reports.push({ ...r, reporter: (await profileOf(r.reporter_id))?.display_name,
+            reported: (await profileOf(r.reported_id))?.display_name });
+          return json({ reports });
+        }
+        if (p === '/api/admin/invites' && m === 'GET') {
+          const invites = await all('SELECT id,label,max_uses,uses,expires_at,revoked_at,created_at FROM invites ORDER BY created_at DESC LIMIT 100');
+          return json({ invites, inviteOnly: env.INVITE_ONLY === '1' });
+        }
+        if (p === '/api/admin/invites' && m === 'POST') {
+          if (me.role !== 'admin') return err(403, 'Só admin gera convites.');
+          const code = 'VIBE-' + [...crypto.getRandomValues(new Uint8Array(4))]
+            .map(x => x.toString(16).padStart(2, '0')).join('').toUpperCase();
+          const days = Math.min(90, Math.max(1, Number(body.expiresDays || 14)));
+          const inv = { id: uid(), label: String(body.label || '').slice(0, 80),
+            maxUses: Math.min(50, Math.max(1, Number(body.maxUses || 1))),
+            expiresAt: new Date(Date.now() + days * 86400e3).toISOString() };
+          await run('INSERT INTO invites VALUES(?,?,?,?,?,0,?,NULL,?)', inv.id, await sha256(code), inv.label, me.id, inv.maxUses, inv.expiresAt, now());
+          await run('INSERT INTO audit VALUES(?,?,?,?,?,?)', uid(), me.id, 'invites.create', inv.id, inv.label, now());
+          return json({ invite: { ...inv, code } }, 201);
+        }
+        const invMatch = p.match(/^\/api\/admin\/invites\/([\w-]+)\/revoke$/);
+        if (invMatch && m === 'POST') {
+          if (me.role !== 'admin') return err(403, 'Só admin revoga convites.');
+          await run('UPDATE invites SET revoked_at=? WHERE id=?', now(), invMatch[1]);
+          await run('INSERT INTO audit VALUES(?,?,?,?,?,?)', uid(), me.id, 'invites.revoke', invMatch[1], '', now());
+          return json({ ok: true });
+        }
+        const resetMatch = p.match(/^\/api\/admin\/users\/([\w-]+)\/reset-password$/);
+        if (resetMatch && m === 'POST') {
+          if (me.role !== 'admin') return err(403, 'Só admin redefine senhas.');
+          const temp = 'Vibe-' + [...crypto.getRandomValues(new Uint8Array(6))]
+            .map(x => x.toString(16).padStart(2, '0')).join('');
+          const info = await run('UPDATE users SET pass=? WHERE id=?', await hashPassword(temp), resetMatch[1]);
+          if (!info.meta?.changes) return err(404, 'Usuário não encontrado.');
+          await run('DELETE FROM sessions WHERE user_id=?', resetMatch[1]);
+          await run('INSERT INTO audit VALUES(?,?,?,?,?,?)', uid(), me.id, 'users.reset-password', resetMatch[1], '', now());
+          return json({ temporaryPassword: temp, note: 'Mostrada uma única vez. Envie por canal seguro e peça para trocar em Perfil.' });
+        }
+        const adm = p.match(/^\/api\/admin\/(reports|users)\/([\w-]+)\/(resolve|suspend|activate)$/);
+        if (adm && m === 'POST') {
+          const [, kind, target, action] = adm;
+          if (kind === 'reports' && action === 'resolve')
+            await run("UPDATE reports SET status='resolved',reviewed_by=?,reviewed_at=? WHERE id=?", me.id, now(), target);
+          if (kind === 'users' && me.role !== 'admin') return err(403, 'Só admin pode suspender contas.');
+          if (kind === 'users' && action === 'suspend')
+            await run("UPDATE users SET status='suspended' WHERE id=? AND role<>'admin'", target);
+          if (kind === 'users' && action === 'activate')
+            await run("UPDATE users SET status='active' WHERE id=?", target);
+          await run('INSERT INTO audit VALUES(?,?,?,?,?,?)', uid(), me.id, `${kind}.${action}`, target, String(body.note || '').slice(0, 500), now());
+          return json({ ok: true });
+        }
+        if (p === '/api/admin/users' && m === 'GET') {
+          const users = await all(`SELECT u.id,u.email,u.role,u.status,u.created_at,p.display_name
+            FROM users u LEFT JOIN profiles p ON p.user_id=u.id ORDER BY u.created_at DESC LIMIT 100`);
+          return json({ users });
+        }
+      }
+      return err(404, 'Rota não encontrada.');
+    } catch (e) {
+      console.error('[vibeconnect-worker]', e?.message);
+      return err(500, 'Erro interno. Tente de novo.');
+    }
+  }
+};
