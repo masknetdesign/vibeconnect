@@ -15,15 +15,16 @@ const initials = name => (name || '?').trim().split(/\s+/).slice(0, 2).map(w => 
 const avatarHtml = (p, small = false) => p?.avatar
   ? `<img class="avatar ${small ? 'small' : ''}" src="${p.avatar}" alt="Foto de ${esc(p.displayName)}">`
   : `<div class="avatar ${small ? 'small' : ''}" aria-hidden="true">${esc(initials(p?.displayName))}</div>`;
+const icon = n => `<svg class="ic" aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const fmtTime = iso => iso ? new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
 
 // ---------- tema / PWA ----------
-function applyTheme(t) { document.documentElement.dataset.theme = t; localStorage.setItem('vc-theme', t); $('#btn-theme').textContent = t === 'dark' ? '☀️' : '🌙'; }
+function applyTheme(t) { document.documentElement.dataset.theme = t; localStorage.setItem('vc-theme', t); $('#btn-theme').innerHTML = icon(t === 'dark' ? 'sun' : 'moon'); }
 applyTheme(localStorage.getItem('vc-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
 $('#btn-theme').onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 addEventListener('offline', () => toast('Você está offline. Algumas ações vão esperar a conexão voltar.'));
-addEventListener('online', () => toast('Conexão de volta 💜'));
+addEventListener('online', () => toast('Conexão de volta.'));
 
 // ---------- modal ----------
 function modal(html) {
@@ -49,16 +50,18 @@ function renderAuth(mode = 'login', note = '') {
   const resetToken = new URLSearchParams(location.search).get('reset');
   if (resetToken) mode = 'reset';
   $('#main').innerHTML = `
-  <section class="hero"><div class="logo" style="width:64px;height:64px;font-size:34px;margin:auto;border-radius:20px">V</div>
-  <h1>VibeConnect</h1><p>Conecte-se. Converse. Viva novas experiências.</p>
-  <p class="muted">Descubra pessoas, faça amizades e converse por chat, voz e vídeo. Somente para maiores de 18 anos.</p></section>
+  <section class="hero">
+  <div class="wordmark"><span class="logo">v<i>.</i></span><strong>vibe<em>connect</em></strong></div>
+  <p class="eyebrow">Beta fechado · só com convite · 18+</p>
+  <h1>Gente de verdade,<br><em>conversa</em> de verdade.</h1>
+  <p>Sem perfil fake, sem robô fingindo interesse. Você descobre pessoas, a curtida é mútua, e aí sim abre o chat e a chamada de voz ou vídeo.</p></section>
   <section class="card auth-card">
     ${note ? `<div class="error" role="alert">${esc(note)}</div>` : ''}<div id="auth-error"></div>
     ${mode === 'login' ? `<h2>Entrar</h2><form id="f-login">
       <label for="email">E-mail</label><input id="email" type="email" autocomplete="email" required>
       <label for="password">Senha</label><input id="password" type="password" autocomplete="current-password" required>
       <button class="btn block">Entrar</button></form>
-      <p class="muted">Ainda não tem conta? <button class="link" id="go-register">Criar conta grátis</button><br>
+      <p class="muted">Ainda não tem conta? <button class="link" id="go-register">Criar conta com convite</button><br>
       <button class="link" id="go-forgot">Esqueci minha senha</button></p>`
     : mode === 'register' ? `<h2>Criar conta</h2><form id="f-register">
       <label for="name">Como quer ser chamado(a)?</label><input id="name" maxlength="60" autocomplete="name" required>
@@ -91,7 +94,7 @@ function renderAuth(mode = 'login', note = '') {
     try { state.me = await api('/api/auth/register', { method: 'POST', body: { displayName: $('#name').value, email: $('#email').value, password: $('#password').value,
       city: $('#city').value, interests: $('#interests').value.split(',').map(s => s.trim()).filter(Boolean),
       adult: $('#adult').checked, terms: $('#terms').checked, discoveryOptIn: $('#discovery').checked, inviteCode: $('#invite')?.value || '' } });
-      toast('Conta criada! Complete seu perfil para ser descoberto(a) 💜'); enterApp('profile'); } catch (err) { fail(err); } });
+      toast('Conta criada. Complete seu perfil para aparecer na descoberta.'); enterApp('profile'); } catch (err) { fail(err); } });
   $('#f-forgot')?.addEventListener('submit', async e => { e.preventDefault();
     try { const r = await api('/api/auth/forgot', { method: 'POST', body: { email: $('#email').value } });
       $('#forgot-result').innerHTML = `<div class="card"><p>${esc(r.message)}</p>${r.devToken ? `<p class="muted">${esc(r.devNote)}</p><p>Código (dev): <code>${esc(r.devToken)}</code></p><button class="btn" id="go-reset">Usar código</button>` : ''}</div>`;
@@ -132,16 +135,16 @@ $('#btn-notifications').onclick = async () => {
 function personCard(p) {
   return `<article class="card person">${avatarHtml(p)}
     <h3>${esc(p.displayName)} <span class="dot ${p.online ? 'on' : ''}" title="${p.online ? 'Online agora' : 'Offline'}"></span></h3>
-    <p class="muted">${esc([p.city, p.state].filter(Boolean).join(' · ') || 'Brasil')} · ${{ available: 'Disponível', busy: 'Ocupado(a)', away: 'Ausente' }[p.availability] || ''}</p>
-    ${p.bio ? `<p>${esc(p.bio)}</p>` : ''}
+    <p class="meta">${esc([p.city, p.state].filter(Boolean).join(' · ') || 'Brasil')} · ${{ available: 'Disponível', busy: 'Ocupado(a)', away: 'Ausente' }[p.availability] || ''}</p>
+    ${p.bio ? `<p class="bio">${esc(p.bio)}</p>` : ''}
     <div class="chips">${p.interests.map(i => `<span class="chip">${esc(i)}</span>`).join('')}</div>
-    ${p.mutual ? '<p><strong>💜 Conexão mútua — já podem conversar!</strong></p>' : p.likesMe ? '<p class="muted">Curtiu você — curta de volta para conversar.</p>' : ''}
+    ${p.mutual ? '<span class="mutual-tag">Conexão mútua — já podem conversar</span>' : p.likesMe ? '<p class="muted">Curtiu você — curta de volta para conversar.</p>' : ''}
     <div class="actions">
-      <button class="btn" data-act="like" data-id="${p.id}">${p.liked ? '💜 Curtido' : '🤍 Curtir'}</button>
-      <button class="btn secondary" data-act="favorite" data-id="${p.id}">${p.favorite ? '⭐ Favorito' : '☆ Favoritar'}</button>
-      ${p.mutual ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">💬 Chat</button>
-      <button class="btn secondary" data-act="audio" data-id="${p.id}">📞 Voz</button>
-      <button class="btn secondary" data-act="video" data-id="${p.id}">🎥 Vídeo</button>` : ''}
+      <button class="btn" data-act="like" data-id="${p.id}">${icon('heart')}${p.liked ? 'Curtido' : 'Curtir'}</button>
+      <button class="btn secondary" data-act="favorite" data-id="${p.id}">${icon('star')}${p.favorite ? 'Favorito' : 'Favoritar'}</button>
+      ${p.mutual ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
+      <button class="btn secondary" data-act="audio" data-id="${p.id}">${icon('phone')}Voz</button>
+      <button class="btn secondary" data-act="video" data-id="${p.id}">${icon('video')}Vídeo</button>` : ''}
       <button class="btn secondary" data-act="more" data-id="${p.id}" data-name="${esc(p.displayName)}">•••</button>
     </div></article>`;
 }
@@ -153,13 +156,13 @@ function bindPersonActions(people, rerender) {
       if (act === 'like' || act === 'favorite') {
         const active = act === 'like' ? !p.liked : !p.favorite;
         const r = await api(`/api/people/${p.id}/${act}`, { method: 'POST', body: { active } });
-        toast(act === 'like' && r.mutual ? `💜 Conexão mútua com ${p.displayName}! Chat e chamadas liberados.` : active ? 'Feito!' : 'Removido.');
+        toast(act === 'like' && r.mutual ? `Conexão mútua com ${p.displayName}. Chat e chamadas liberados.` : active ? 'Feito!' : 'Removido.');
         rerender();
       } else if (act === 'chat') openChatWith(p);
       else if (act === 'audio' || act === 'video') startCall(p, act);
       else if (act === 'more') modal(`<h2>${esc(p.displayName)}</h2>
-        <button class="btn secondary block" id="m-report">🚩 Denunciar</button>
-        <button class="btn danger block" id="m-block">🚫 Bloquear</button>
+        <button class="btn secondary block" id="m-report">${icon('flag')}Denunciar</button>
+        <button class="btn danger block" id="m-block">${icon('ban')}Bloquear</button>
         <button class="btn block" data-close>Cancelar</button>`);
       $('#m-block')?.addEventListener('click', async () => { await api(`/api/people/${p.id}/block`, { method: 'POST', body: { active: true } }); closeModal(); toast(`${p.displayName} bloqueado(a). Vocês não verão um ao outro.`); rerender(); });
       $('#m-report')?.addEventListener('click', () => {
@@ -175,7 +178,7 @@ function bindPersonActions(people, rerender) {
 async function viewHome() {
   const [{ connections }, disc] = await Promise.all([api('/api/connections'), api('/api/discovery')]);
   const name = state.me.profile.displayName.split(' ')[0];
-  $('#main').innerHTML = `<section class="hero" style="padding:16px"><h1>Olá, ${esc(name)} 💜</h1>
+  $('#main').innerHTML = `<section class="home-head"><h1>Olá, ${esc(name)}.</h1>
     <p>${connections.length ? `Você tem ${connections.length} ${connections.length === 1 ? 'conexão' : 'conexões'}.` : 'Curta pessoas em Descobrir — quando a curtida for mútua, chat e chamadas são liberados.'}</p></section>
     ${connections.length ? `<h2>Suas conexões</h2><div class="grid">${connections.map(personCard).join('')}</div>` : ''}
     <h2>Para você conhecer</h2>
@@ -205,7 +208,7 @@ async function viewChats() {
   $('#main').innerHTML = `<h1>Conversas</h1>${conversations.length ? conversations.map(c => `
     <button class="list-item" data-conv="${c.id}">${avatarHtml(c.person, true)}
     <span class="grow"><strong>${esc(c.person.displayName)}</strong> <span class="dot ${c.person.online ? 'on' : ''}"></span><br>
-    <span class="muted truncate">${c.lastMessage ? esc((c.lastMessage.mine ? 'Você: ' : '') + c.lastMessage.body) : 'Diga olá 👋'}</span></span>
+    <span class="muted truncate">${c.lastMessage ? esc((c.lastMessage.mine ? 'Você: ' : '') + c.lastMessage.body) : 'Vocês ainda não conversaram. Diga oi.'}</span></span>
     ${c.unread ? `<span class="badge" style="position:static">${c.unread}</span>` : ''}</button>`).join('')
     : '<div class="card empty">Nenhuma conversa ainda.<br>Quando você e outra pessoa se curtirem, a conversa aparece aqui.</div>'}`;
   document.querySelectorAll('[data-conv]').forEach(b => b.onclick = () => {
@@ -222,7 +225,7 @@ async function openChat(convId, person) {
   $('#main').innerHTML = `<button class="link" id="chat-back">← Conversas</button>
     <div class="card"><div class="row">${avatarHtml(person, true)}<div class="grow"><strong>${esc(person.displayName)}</strong><br>
     <span class="muted" id="chat-status">${person.online ? 'Online agora' : 'Offline'}</span></div>
-    <button class="btn secondary" id="chat-audio">📞</button><button class="btn secondary" id="chat-video">🎥</button></div>
+    <button class="btn secondary" id="chat-audio" aria-label="Chamada de voz">${icon('phone')}</button><button class="btn secondary" id="chat-video" aria-label="Chamada de vídeo">${icon('video')}</button></div>
     <div class="messages" id="msgs" aria-live="polite"></div>
     <form class="composer" id="composer"><input id="msg-input" maxlength="2000" placeholder="Escreva uma mensagem…" autocomplete="off" aria-label="Mensagem">
     <button class="btn">Enviar</button></form></div>`;
@@ -235,7 +238,7 @@ async function openChat(convId, person) {
     box.scrollTop = box.scrollHeight; };
   const { messages } = await api(`/api/conversations/${convId}/messages`);
   messages.forEach(renderMsg);
-  if (!messages.length) box.innerHTML = '<p class="empty">Nenhuma mensagem ainda. Que tal um olá? 👋</p>';
+  if (!messages.length) box.innerHTML = '<p class="empty">Nenhuma mensagem ainda. Comece com algo simples — um oi e um assunto em comum funcionam.</p>';
   await api(`/api/conversations/${convId}/read`, { method: 'POST', body: {} }); refreshBadges();
   let typingTimer;
   $('#msg-input').addEventListener('input', () => { clearTimeout(typingTimer);
@@ -256,7 +259,7 @@ async function viewCalls() {
   const label = { ringing: 'Chamando', accepted: 'Aceita', connecting: 'Conectando', connected: 'Concluída', ended: 'Encerrada', rejected: 'Recusada', cancelled: 'Cancelada', missed: 'Perdida' };
   $('#main').innerHTML = `<h1>Chamadas</h1>${calls.length ? calls.map(c => `<div class="list-item">${avatarHtml(c.person, true)}
     <span class="grow"><strong>${esc(c.person?.displayName || 'Pessoa')}</strong><br><span class="muted">
-    ${c.outgoing ? '↗ Efetuada' : '↙ Recebida'} · ${c.kind === 'video' ? '🎥 Vídeo' : '📞 Voz'} · ${label[c.status] || c.status}
+    ${c.outgoing ? '↗ Efetuada' : '↙ Recebida'} · ${c.kind === 'video' ? 'Vídeo' : 'Voz'} · ${label[c.status] || c.status}
     ${c.durationSec ? ` · ${Math.floor(c.durationSec / 60)}min ${c.durationSec % 60}s` : ''}<br>${fmtTime(c.createdAt)}</span></span>
     ${c.person ? `<button class="btn secondary" data-call-again="${c.person.id}" data-kind="${c.kind}">Ligar</button>` : ''}</div>`).join('')
     : '<div class="card empty">Nenhuma chamada ainda.<br>Chamadas de voz e vídeo ficam disponíveis com suas conexões mútuas.</div>'}`;
@@ -269,9 +272,9 @@ async function viewCalls() {
 async function viewProfile() {
   const me = await api('/api/me'); state.me = me; const p = me.profile;
   const { favorites, blocked } = await api('/api/connections');
-  $('#main').innerHTML = `<h1>Meu perfil</h1><div class="card" style="text-align:center">${avatarHtml(p)}
+  $('#main').innerHTML = `<h1>Meu perfil</h1><div class="card">${avatarHtml(p)}
     <h2>${esc(p.displayName)}</h2><p class="muted">${esc(me.email)}${me.role !== 'user' ? ` · ${esc(me.role)}` : ''}</p>
-    <label class="btn secondary" style="display:inline-block">📷 Trocar foto<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
+    <label class="btn secondary" style="display:inline-block">${icon('camera')}Trocar foto<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
     ${p.avatar ? '<button class="btn secondary" id="avatar-remove">Remover foto</button>' : ''}</div>
   <form class="card" id="f-profile"><h2>Editar perfil</h2>
     <label>Nome de exibição<input id="p-name" value="${esc(p.displayName)}" maxlength="60" required></label>
@@ -293,7 +296,7 @@ async function viewProfile() {
     <button class="btn secondary block" data-legal="termos">Termos de Uso</button>
     <button class="btn secondary block" data-legal="privacidade">Privacidade e LGPD</button>
     <button class="btn secondary block" data-legal="comunidade">Diretrizes da comunidade</button>
-    ${me.role !== 'user' ? '<button class="btn block" id="s-admin">🛡️ Painel de moderação</button>' : ''}
+    ${me.role !== 'user' ? `<button class="btn block" id="s-admin">${icon('shield')}Painel de moderação</button>` : ''}
     <button class="btn secondary block" id="s-logout">Sair da conta</button>
     <button class="btn danger block" id="s-delete">Excluir minha conta</button>
     <p class="muted">Ajuda: bloqueio e denúncia estão no botão “•••” de cada perfil. Chamadas não são gravadas.</p></div>`;
@@ -305,7 +308,7 @@ async function viewProfile() {
     await api('/api/me', { method: 'PUT', body: { displayName: $('#p-name').value, bio: $('#p-bio').value, city: $('#p-city').value,
       state: $('#p-state').value, interests: $('#p-interests').value.split(',').map(s => s.trim()).filter(Boolean),
       availability: $('#p-avail').value, visible: $('#p-visible').checked, discoveryOptIn: $('#p-discovery').checked } });
-    toast('Perfil salvo 💜'); show('profile'); };
+    toast('Perfil salvo.'); show('profile'); };
   $('#avatar-file').onchange = async e => {
     const file = e.target.files[0]; if (!file) return;
     const img = new Image(); img.src = URL.createObjectURL(file); await img.decode();
@@ -330,7 +333,7 @@ async function viewAdmin() {
   const [ov, { reports }, { users }] = await Promise.all([api('/api/admin/overview'), api('/api/admin/reports'), api('/api/admin/users')]);
   $('#main').innerHTML = `<button class="link" id="adm-back">← Perfil</button><h1>Moderação</h1>
   <div class="grid">${[['Usuários', ov.users], ['Ativos', ov.activeUsers], ['Mensagens', ov.messages], ['Chamadas', ov.calls], ['Denúncias abertas', ov.openReports]]
-    .map(([k, v]) => `<div class="card" style="text-align:center"><h2>${v}</h2><p class="muted">${k}</p></div>`).join('')}</div>
+    .map(([k, v]) => `<div class="card"><h2>${v}</h2><p class="muted">${k}</p></div>`).join('')}</div>
   <div class="card"><h2>Denúncias</h2>${reports.length ? `<table><tr><th>Quando</th><th>De → Para</th><th>Motivo</th><th>Status</th><th></th></tr>
     ${reports.map(r => `<tr><td>${fmtTime(r.created_at)}</td><td>${esc(r.reporter || '?')} → ${esc(r.reported || '?')}</td>
     <td>${esc(r.reason)}${r.details ? `<br><span class="muted">${esc(r.details)}</span>` : ''}</td><td>${esc(r.status)}</td>
@@ -385,7 +388,7 @@ function connectEvents() {
         if (!seenNotifs.has(n.id)) {
           seenNotifs.add(n.id);
           if (!firstPoll && !n.read) {
-            if (n.type === 'message' && state.conversation !== n.data?.conversationId) toast('💬 Nova mensagem recebida');
+            if (n.type === 'message' && state.conversation !== n.data?.conversationId) toast('Nova mensagem recebida.');
             else if (n.type !== 'message' && n.type !== 'call') toast(`${n.title} — ${n.body}`);
           }
         }
@@ -480,7 +483,7 @@ class CallSession {
   }
   onConnState() {
     const s = this.pc.connectionState;
-    if (s === 'connected') { this.setStatus('Conectado 💜'); this.markMedia();
+    if (s === 'connected') { this.setStatus('Conectado'); this.markMedia();
       api('/api/calls/connected', { method: 'POST', body: { callId: this.call.id } }).catch(() => {}); }
     else if (s === 'connecting') this.setStatus('Conectando…');
     else if (s === 'disconnected') { this.setStatus('Conexão instável — tentando recuperar…'); this.scheduleRecovery(); }
@@ -562,14 +565,14 @@ function renderCallScreen(person, kind, status, incoming = false) {
     <p id="call-status">${esc(status)}</p></div>
     <p class="call-stats" id="call-stats"></p>
     <div class="call-controls">
-      ${incoming ? `<button class="call-btn accept" id="c-accept" aria-label="Aceitar">📞</button>
-      <button class="call-btn end" id="c-reject" aria-label="Recusar">✖</button>`
-      : `<button class="call-btn" id="c-mute" aria-label="Silenciar microfone">🎙️</button>
-      ${kind === 'video' ? `<button class="call-btn" id="c-camera" aria-label="Ligar/desligar câmera">🎥</button>
-      <button class="call-btn" id="c-flip" aria-label="Trocar câmera">🔄</button>
-      <button class="call-btn" id="c-pip" aria-label="Picture in picture">🗔</button>` : ''}
-      <button class="call-btn" id="c-full" aria-label="Tela cheia">⛶</button>
-      <button class="call-btn end" id="c-end" aria-label="Encerrar chamada">📞</button>`}
+      ${incoming ? `<button class="call-btn accept" id="c-accept" aria-label="Aceitar">${icon('phone')}</button>
+      <button class="call-btn end" id="c-reject" aria-label="Recusar">${icon('x')}</button>`
+      : `<button class="call-btn" id="c-mute" aria-label="Silenciar microfone">${icon('mic')}</button>
+      ${kind === 'video' ? `<button class="call-btn" id="c-camera" aria-label="Ligar/desligar câmera">${icon('video')}</button>
+      <button class="call-btn" id="c-flip" aria-label="Trocar câmera">${icon('flip')}</button>
+      <button class="call-btn" id="c-pip" aria-label="Picture in picture">${icon('pip')}</button>` : ''}
+      <button class="call-btn" id="c-full" aria-label="Tela cheia">${icon('full')}</button>
+      <button class="call-btn end" id="c-end" aria-label="Encerrar chamada">${icon('phone')}</button>`}
     </div></div>`;
 }
 function bindCallControls(session) {
@@ -577,7 +580,7 @@ function bindCallControls(session) {
   const local = $('#local-video'); if (local) local.srcObject = stream;
   $('#c-end').onclick = () => session.hangup(session.call.status === 'ringing' && session.outgoing ? 'cancel' : 'end');
   $('#c-mute').onclick = e => { const t = stream.getAudioTracks()[0]; if (t) { t.enabled = !t.enabled;
-    e.currentTarget.classList.toggle('off', !t.enabled); e.currentTarget.textContent = t.enabled ? '🎙️' : '🔇'; } };
+    e.currentTarget.classList.toggle('off', !t.enabled); e.currentTarget.innerHTML = icon(t.enabled ? 'mic' : 'mic-off'); } };
   $('#c-camera')?.addEventListener('click', e => { const t = stream.getVideoTracks()[0]; if (t) { t.enabled = !t.enabled;
     e.currentTarget.classList.toggle('off', !t.enabled); } });
   $('#c-flip')?.addEventListener('click', async () => {
