@@ -2,6 +2,7 @@
 name = "vibeconnect"
 main = "cloudflare/worker.js"
 compatibility_date = "2026-12-01"
+keep_vars = true
 
 # Frontend (mesma pasta public/ da versão VPS); /api/* sempre vai para o Worker
 [assets]
@@ -16,7 +17,7 @@ INVITE_ONLY = "1"
 [[d1_databases]]
 binding = "DB"
 database_name = "vibeconnect"
-database_id = "SUBSTITUA_PELO_ID_DO_D1"  # wrangler d1 create vibeconnect
+database_id = "b06ecf91-11bb-4c3c-93b3-def488be16ba"  # wrangler d1 create vibeconnect
 migrations_dir = "cloudflare/migrations"
 
 # Segredos (NUNCA neste arquivo): wrangler secret put TURN_KEY_ID / TURN_API_TOKEN
