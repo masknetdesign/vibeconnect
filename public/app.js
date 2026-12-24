@@ -498,7 +498,7 @@ class CallSession {
     if (this.ended || this.recoveryTimer) return;
     clearTimeout(this.stableTimer); this.stableSince = null;
     const MAX = 6; // por incidente — duas interrupções seguidas têm orçamentos separados após estabilidade
-    if (this.restartAttempts >= MAX) { this.setStatus('Não foi possível recuperar a conexão.'); return; }
+    if (this.restartAttempts >= MAX) { this.setStatus('Não foi possível conectar. A rede de um dos aparelhos pode estar bloqueando a chamada direta — tentem no Wi-Fi.'); return; }
     const delay = immediate ? 500 : Math.min(15000, 1000 * 2 ** this.restartAttempts);
     this.recoveryTimer = setTimeout(async () => {
       this.recoveryTimer = null;
