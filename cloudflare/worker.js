@@ -41,6 +41,12 @@ function rateLimited(key, max) {
 let turnCache = null; // { iceServers, expires }
 async function turnIceServers(env) {
   const base = [{ urls: 'stun:stun.cloudflare.com:3478' }, { urls: 'stun:stun.l.google.com:19302' }];
+  // TURN genérico (qualquer provedor com credencial estática, ex.: conta gratuita
+  // sem cartão): secrets TURN_URLS (separadas por vírgula), TURN_USERNAME, TURN_CREDENTIAL.
+  if (env.TURN_URLS && env.TURN_USERNAME && env.TURN_CREDENTIAL) {
+    const urls = String(env.TURN_URLS).split(',').map(u => u.trim()).filter(Boolean);
+    if (urls.length) return { iceServers: [...base, { urls, username: env.TURN_USERNAME, credential: env.TURN_CREDENTIAL }], turnConfigured: true };
+  }
   if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) return { iceServers: base, turnConfigured: false };
   if (turnCache && turnCache.expires > Date.now()) return { iceServers: turnCache.iceServers, turnConfigured: true };
   try {
@@ -125,7 +131,7 @@ export default {
       }
 
       if (p === '/api/health' && m === 'GET') return json({ ok: true, app: 'VibeConnect', runtime: 'cloudflare-workers',
-        version: '0.2.0', time: now(), turnConfigured: !!(env.TURN_KEY_ID && env.TURN_API_TOKEN),
+        version: '0.2.0', time: now(), turnConfigured: !!((env.TURN_KEY_ID && env.TURN_API_TOKEN) || (env.TURN_URLS && env.TURN_USERNAME && env.TURN_CREDENTIAL)),
         inviteOnly: env.INVITE_ONLY === '1', termsVersion: TERMS_VERSION });
       if (p === '/api/config' && m === 'GET') {
         const me0 = await currentUser();
