@@ -44,13 +44,14 @@ async function turnIceServers(env) {
   if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) return { iceServers: base, turnConfigured: false };
   if (turnCache && turnCache.expires > Date.now()) return { iceServers: turnCache.iceServers, turnConfigured: true };
   try {
-    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate`, {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`, {
       method: 'POST', headers: { authorization: `Bearer ${env.TURN_API_TOKEN}`, 'content-type': 'application/json' },
       body: JSON.stringify({ ttl: 3600 }) });
     if (!r.ok) return { iceServers: base, turnConfigured: false };
     const data = await r.json();
     const servers = data.iceServers || data.result?.iceServers || [];
-    const list = Array.isArray(servers) ? servers : [servers];
+    const list = (Array.isArray(servers) ? servers : [servers]).filter(x => x && x.urls);
+    if (!list.length) return { iceServers: base, turnConfigured: false };
     turnCache = { iceServers: [...base, ...list], expires: Date.now() + 50 * 60000 };
     return { iceServers: turnCache.iceServers, turnConfigured: true };
   } catch { return { iceServers: base, turnConfigured: false }; }
