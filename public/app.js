@@ -49,10 +49,13 @@ function renderAuth(mode = 'login', note = '') {
   $('#topbar').hidden = true; $('#bottomnav').hidden = true;
   const resetToken = new URLSearchParams(location.search).get('reset');
   if (resetToken) mode = 'reset';
+  const inviteOnly = state.config?.inviteOnly !== false;
+  const tsKey = state.config?.turnstileSiteKey || '';
+  window.__tsToken = '';
   $('#main').innerHTML = `
   <section class="hero">
   <div class="wordmark"><span class="logo">v<i>.</i></span><strong>vibe<em>connect</em></strong></div>
-  <p class="eyebrow">Beta fechado · só com convite · 18+</p>
+  <p class="eyebrow">${inviteOnly ? 'Beta fechado · só com convite · 18+' : 'Aberto para novos membros · 18+'}</p>
   <h1>Gente de verdade,<br><em>conversa</em> de verdade.</h1>
   <p>Sem perfil fake, sem robô fingindo interesse. Você descobre pessoas, a curtida é mútua, e aí sim abre o chat e a chamada de voz ou vídeo.</p></section>
   <section class="card auth-card">
@@ -61,18 +64,19 @@ function renderAuth(mode = 'login', note = '') {
       <label for="email">E-mail</label><input id="email" type="email" autocomplete="email" required>
       <label for="password">Senha</label><input id="password" type="password" autocomplete="current-password" required>
       <button class="btn block">Entrar</button></form>
-      <p class="muted">Ainda não tem conta? <button class="link" id="go-register">Criar conta com convite</button><br>
+      <p class="muted">Ainda não tem conta? <button class="link" id="go-register">${inviteOnly ? 'Criar conta com convite' : 'Criar conta grátis'}</button><br>
       <button class="link" id="go-forgot">Esqueci minha senha</button></p>`
     : mode === 'register' ? `<h2>Criar conta</h2><form id="f-register">
       <label for="name">Como quer ser chamado(a)?</label><input id="name" maxlength="60" autocomplete="name" required>
       <label for="email">E-mail</label><input id="email" type="email" autocomplete="email" required>
       <label for="password">Senha (mín. 8 caracteres)</label><input id="password" type="password" autocomplete="new-password" minlength="8" required>
-      <label for="invite">Código de convite (beta fechado)</label><input id="invite" placeholder="VIBE-XXXXXXXX" value="${esc(new URLSearchParams(location.search).get('convite') || '')}" autocomplete="off">
+      ${inviteOnly ? `<label for="invite">Código de convite (beta fechado)</label><input id="invite" placeholder="VIBE-XXXXXXXX" value="${esc(new URLSearchParams(location.search).get('convite') || '')}" autocomplete="off">` : ''}
       <label for="city">Cidade (opcional)</label><input id="city" maxlength="60" placeholder="Ex.: São Paulo">
       <label for="interests">Interesses (separados por vírgula)</label><input id="interests" placeholder="música, cinema, viagens">
       <label class="check"><input id="adult" type="checkbox" required><span>Declaro que tenho <strong>18 anos ou mais</strong>.</span></label>
       <label class="check"><input id="terms" type="checkbox" required><span>Aceito os <button type="button" class="link" data-legal="termos">Termos</button>, a <button type="button" class="link" data-legal="privacidade">Privacidade</button> e as <button type="button" class="link" data-legal="comunidade">Diretrizes</button>.</span></label>
       <label class="check"><input id="discovery" type="checkbox" checked><span>Quero aparecer na descoberta para outras pessoas.</span></label>
+      ${tsKey ? '<div id="turnstile-box" style="margin-top:16px"></div>' : ''}
       <button class="btn block">Criar minha conta</button></form>
       <p class="muted">Já tem conta? <button class="link" id="go-login">Entrar</button></p>`
     : mode === 'forgot' ? `<h2>Recuperar senha</h2><form id="f-forgot">
@@ -85,6 +89,14 @@ function renderAuth(mode = 'login', note = '') {
       <button class="btn block">Salvar nova senha</button></form>`}
   </section>`;
   document.querySelectorAll('[data-legal]').forEach(b => b.onclick = () => showLegal(b.dataset.legal));
+  if (mode === 'register' && tsKey) {
+    const renderTs = () => window.turnstile?.render('#turnstile-box',
+      { sitekey: tsKey, callback: t => { window.__tsToken = t; }, 'expired-callback': () => { window.__tsToken = ''; } });
+    if (window.turnstile) renderTs();
+    else { const sc = document.createElement('script');
+      sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      sc.async = true; sc.onload = renderTs; document.head.appendChild(sc); }
+  }
   const go = (id, m) => { const el = $(id); if (el) el.onclick = () => renderAuth(m); };
   go('#go-register', 'register'); go('#go-login', 'login'); go('#go-forgot', 'forgot');
   const fail = e => { $('#auth-error').innerHTML = `<div class="error" role="alert">${esc(e.message)}</div>`; };
@@ -93,7 +105,7 @@ function renderAuth(mode = 'login', note = '') {
   $('#f-register')?.addEventListener('submit', async e => { e.preventDefault();
     try { state.me = await api('/api/auth/register', { method: 'POST', body: { displayName: $('#name').value, email: $('#email').value, password: $('#password').value,
       city: $('#city').value, interests: $('#interests').value.split(',').map(s => s.trim()).filter(Boolean),
-      adult: $('#adult').checked, terms: $('#terms').checked, discoveryOptIn: $('#discovery').checked, inviteCode: $('#invite')?.value || '' } });
+      adult: $('#adult').checked, terms: $('#terms').checked, discoveryOptIn: $('#discovery').checked, inviteCode: $('#invite')?.value || '', turnstileToken: window.__tsToken || '' } });
       toast('Conta criada. Complete seu perfil para aparecer na descoberta.'); enterApp('profile'); } catch (err) { fail(err); } });
   $('#f-forgot')?.addEventListener('submit', async e => { e.preventDefault();
     try { const r = await api('/api/auth/forgot', { method: 'POST', body: { email: $('#email').value } });
