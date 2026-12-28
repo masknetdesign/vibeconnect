@@ -179,7 +179,7 @@ export default {
       if (p === '/api/config' && m === 'GET') {
         const me0 = await currentUser();
         const turn = me0 ? await turnIceServers(env) : { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }], turnConfigured: false };
-        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, emailConfigured: Boolean(env.BREVO_API_KEY && env.EMAIL_FROM), ...turn });
+        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, emailConfigured: Boolean(env.BREVO_API_KEY && env.EMAIL_FROM), emailKey: Boolean(env.BREVO_API_KEY), emailFrom: Boolean(env.EMAIL_FROM), ...turn });
       }
       // ---------- AUTH ----------
       if (p === '/api/auth/register' && m === 'POST') {
