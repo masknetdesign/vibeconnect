@@ -11,7 +11,7 @@ binding = "ASSETS"
 run_worker_first = ["/api/*"]
 
 [vars]
-INVITE_ONLY = "1"
+INVITE_ONLY = "0"
 TURNSTILE_SITE_KEY = "0x4AAAAAAHGek8558iUZPl9Q"
 ADMIN_EMAIL = "masknetdesign@gmail.com"   # defina no painel ou aqui antes do 1o cadastro
 
