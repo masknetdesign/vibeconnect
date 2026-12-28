@@ -135,6 +135,20 @@ export default {
               kind, await ipHash(), since).catch(() => null);
         return row?.n || 0;
       }
+
+      // --- e-mail transacional (Brevo, gratuito sem cartão) ---
+      async function sendEmail(to, subject, text) {
+        if (!env.BREVO_API_KEY || !env.EMAIL_FROM) return false;
+        try {
+          const r = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: { 'api-key': env.BREVO_API_KEY, 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ sender: { name: 'VibeConnect', email: env.EMAIL_FROM },
+              to: [{ email: to }], subject, textContent: text })
+          });
+          return r.ok;
+        } catch { return false; }
+      }
       async function verifyTurnstile(token) {
         if (!env.TURNSTILE_SECRET) return true; // ainda não configurado (beta)
         if (!token) return false;
@@ -220,8 +234,25 @@ export default {
         return json({ ok: true }, 200, { 'set-cookie': 'vc_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure' });
       }
       if (p === '/api/auth/forgot' && m === 'POST') {
-        // Sem e-mail transacional no beta: recuperação é pelo admin (senha temporária).
-        return json({ ok: true, message: 'No beta fechado, peça uma senha temporária para quem te convidou (admin).' });
+        const email = String(body.email || '').trim().toLowerCase();
+        const generic = 'Se este e-mail tiver conta, enviamos um link de recuperação. Confira a caixa de entrada e o spam.';
+        if (!env.BREVO_API_KEY || !env.EMAIL_FROM)
+          return json({ ok: true, message: 'Recuperação por e-mail ainda não ativada. Fale com o suporte para uma senha temporária.' });
+        if ((await authCount('forgot', 60, email)) >= 5)
+          return err(429, 'Muitos pedidos de recuperação. Aguarde uma hora e tente de novo.');
+        await authEvent('forgot', email);
+        const u = email ? await first('SELECT id FROM users WHERE email=? AND status=?', email, 'active') : null;
+        if (u) {
+          const token = uid() + uid();
+          const expires = new Date(Date.now() + 60 * 60000).toISOString();
+          await run('INSERT INTO password_resets VALUES(?,?,?,NULL)', await sha256(token), u.id, expires);
+          const link = (env.APP_URL || new URL(request.url).origin) + '/?reset=' + encodeURIComponent(token);
+          await sendEmail(email, 'Recuperação de senha — VibeConnect',
+            'Olá!\n\nRecebemos um pedido para redefinir sua senha no VibeConnect.\n' +
+            'Abra este link em até 1 hora para criar uma nova senha:\n' + link +
+            '\n\nSe não foi você, ignore este e-mail: sua senha continua a mesma.\n\nVibeConnect');
+        }
+        return json({ ok: true, message: generic });
       }
       if (p === '/api/auth/reset' && m === 'POST') {
         const r = await first('SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?',
