@@ -13,6 +13,7 @@ run_worker_first = ["/api/*"]
 [vars]
 INVITE_ONLY = "0"
 TURNSTILE_SITE_KEY = "0x4AAAAAAHGek8558iUZPl9Q"
+EMAIL_FROM = "masknetdesign@gmail.com"
 ADMIN_EMAIL = "masknetdesign@gmail.com"   # defina no painel ou aqui antes do 1o cadastro
 
 [[d1_databases]]
