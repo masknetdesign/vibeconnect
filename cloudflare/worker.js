@@ -120,6 +120,35 @@ export default {
       async function expireCalls() {
         await run("UPDATE calls SET status='missed',ended_at=?,end_reason='expired' WHERE status='ringing' AND expires_at<?", now(), now());
       }
+      // --- abertura pública protegida ---
+      const ipHash = () => sha256('ip:' + ip);
+      async function authEvent(kind, email) {
+        await run('INSERT INTO auth_events VALUES(?,?,?,?,?)', uid(), kind, await ipHash(),
+          email ? await sha256('email:' + email) : null, now()).catch(() => {});
+      }
+      async function authCount(kind, minutes, email) {
+        const since = new Date(Date.now() - minutes * 60000).toISOString();
+        const row = email
+          ? await first('SELECT COUNT(*) n FROM auth_events WHERE kind=? AND ip_hash=? AND email_hash=? AND created_at>?',
+              kind, await ipHash(), await sha256('email:' + email), since).catch(() => null)
+          : await first('SELECT COUNT(*) n FROM auth_events WHERE kind=? AND ip_hash=? AND created_at>?',
+              kind, await ipHash(), since).catch(() => null);
+        return row?.n || 0;
+      }
+      async function verifyTurnstile(token) {
+        if (!env.TURNSTILE_SECRET) return true; // ainda não configurado (beta)
+        if (!token) return false;
+        try {
+          const form = new FormData();
+          form.append('secret', env.TURNSTILE_SECRET);
+          form.append('response', token);
+          if (ip !== 'local') form.append('remoteip', ip);
+          const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify',
+            { method: 'POST', body: form });
+          const data = await r.json().catch(() => ({}));
+          return data.success === true;
+        } catch { return false; }
+      }
       async function convFor(a, b, create = false) {
         const [lo, hi] = [a, b].sort();
         let c = await first('SELECT * FROM conversations WHERE user_low=? AND user_high=?', lo, hi);
@@ -136,7 +165,7 @@ export default {
       if (p === '/api/config' && m === 'GET') {
         const me0 = await currentUser();
         const turn = me0 ? await turnIceServers(env) : { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }], turnConfigured: false };
-        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', ...turn });
+        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, ...turn });
       }
       // ---------- AUTH ----------
       if (p === '/api/auth/register' && m === 'POST') {
@@ -147,6 +176,11 @@ export default {
         if (name.length < 2 || name.length > 60) return err(400, 'Informe um nome de exibição válido.');
         if (body.adult !== true) return err(400, 'O VibeConnect é apenas para maiores de 18 anos.');
         if (body.terms !== true) return err(400, 'Aceite os Termos e a Política de Privacidade.');
+        if (await authCount('register', 60) >= 10)
+          return err(429, 'Muitos cadastros desta rede em pouco tempo. Aguarde uma hora e tente de novo.');
+        await authEvent('register', email);
+        if (!(await verifyTurnstile(String(body.turnstileToken || ''))))
+          return err(400, 'Confirmação anti-robô falhou. Recarregue a página e tente de novo.');
         if (await first('SELECT 1 x FROM users WHERE email=?', email)) return err(409, 'Este e-mail já tem conta. Faça login.');
         let invite = null;
         const bootstrapAdmin = env.ADMIN_EMAIL && email === String(env.ADMIN_EMAIL).toLowerCase()
@@ -170,8 +204,14 @@ export default {
         return startSession(idv, 201);
       }
       if (p === '/api/auth/login' && m === 'POST') {
-        const u = await first('SELECT * FROM users WHERE email=?', String(body.email || '').trim().toLowerCase());
-        if (!u || !(await verifyPassword(String(body.password || ''), u.pass))) return err(401, 'E-mail ou senha incorretos.');
+        const email = String(body.email || '').trim().toLowerCase();
+        if (await authCount('login_fail', 15, email) >= 10)
+          return err(429, 'Muitas tentativas de login. Aguarde 15 minutos e tente de novo.');
+        const u = await first('SELECT * FROM users WHERE email=?', email);
+        if (!u || !(await verifyPassword(String(body.password || ''), u.pass))) {
+          await authEvent('login_fail', email);
+          return err(401, 'E-mail ou senha incorretos.');
+        }
         if (u.status !== 'active') return err(403, 'Conta suspensa. Fale com o suporte.');
         return startSession(u.id, 200);
       }
@@ -272,6 +312,13 @@ export default {
         if ((action === 'like' || action === 'favorite') && body.active !== false
           && (!targetProfile.visible || !targetProfile.discovery_opt_in))
           return err(403, 'Perfil indisponível para interação.');
+        if (action === 'like' && body.active !== false) {
+          const ageDays = (Date.now() - Date.parse(me.created_at || now())) / 86400e3;
+          const dayAgo = new Date(Date.now() - 86400e3).toISOString();
+          const likesToday = (await first('SELECT COUNT(*) n FROM likes WHERE from_id=? AND created_at>?', me.id, dayAgo))?.n || 0;
+          if (ageDays < 1 && likesToday >= 50)
+            return err(429, 'Conta nova tem limite diário de curtidas para evitar spam. Volte amanhã.');
+        }
         const table = { like: 'likes', favorite: 'favorites', block: 'blocks' }[action];
         if (body.active === false) {
           await run(`DELETE FROM ${table} WHERE from_id=? AND to_id=?`, me.id, target);
@@ -344,6 +391,13 @@ export default {
           const text = String(body.body || '').trim(), nonce = String(body.nonce || uid()).slice(0, 80);
           if (!text || text.length > 2000) return err(400, 'Mensagem vazia ou longa demais (máx. 2000 caracteres).');
           const existing = await first('SELECT * FROM messages WHERE sender_id=? AND nonce=?', me.id, nonce);
+          if (!existing) {
+            const ageDays = (Date.now() - Date.parse(me.created_at || now())) / 86400e3;
+            const hourAgo = new Date(Date.now() - 3600e3).toISOString();
+            const sentHour = (await first('SELECT COUNT(*) n FROM messages WHERE sender_id=? AND created_at>?', me.id, hourAgo))?.n || 0;
+            if (sentHour >= (ageDays < 7 ? 60 : 300))
+              return err(429, 'Limite de mensagens por hora atingido. Aguarde um pouco.');
+          }
           if (existing) return json({ message: { id: existing.id, mine: true, body: existing.body, at: existing.created_at }, deduplicated: true });
           const msg = { id: uid(), at: now() };
           await run('INSERT INTO messages VALUES(?,?,?,?,?,?,NULL)', msg.id, cid, me.id, text, nonce, msg.at);
