@@ -178,7 +178,9 @@ $('#btn-notifications').onclick = async () => {
   await api('/api/notifications/read', { method: 'POST', body: {} }); refreshBadges();
 };
 function personCard(p) {
+  const photos = p.photos?.length ? p.photos : (p.avatar ? [p.avatar] : []);
   return `<article class="card person">${avatarHtml(p)}
+    ${photos.length > 1 ? `<div class="thumbs">${photos.map((ph, i) => `<button class="thumb ${i === 0 ? 'on' : ''}" data-photo="${esc(ph)}" aria-label="Foto ${i + 1} de ${esc(p.displayName)}"><img src="${esc(ph)}" alt=""></button>`).join('')}</div>` : ''}
     <h3>${esc(p.displayName)} <span class="dot ${p.online ? 'on' : ''}" title="${p.online ? 'Online agora' : 'Offline'}"></span></h3>
     <p class="meta">${esc([p.city, p.state].filter(Boolean).join(' · ') || 'Brasil')} · ${{ available: 'Disponível', busy: 'Ocupado(a)', away: 'Ausente' }[p.availability] || ''}</p>
     ${p.bio ? `<p class="bio">${esc(p.bio)}</p>` : ''}
@@ -195,6 +197,11 @@ function personCard(p) {
     </div></article>`;
 }
 function bindPersonActions(people, rerender) {
+  document.querySelectorAll('[data-photo]').forEach(t => t.onclick = () => {
+    const card = t.closest('.person'); const main = card?.querySelector('img.avatar');
+    if (main) main.src = t.dataset.photo;
+    card?.querySelectorAll('.thumb').forEach(x => x.classList.toggle('on', x === t));
+  });
   const byId = Object.fromEntries(people.map(p => [p.id, p]));
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
     const p = byId[b.dataset.id]; const act = b.dataset.act;
@@ -409,8 +416,9 @@ async function viewProfile() {
   const walletHtml = await walletCardHtml();
   $('#main').innerHTML = `<h1>Meu perfil</h1><div class="card">${avatarHtml(p)}
     <h2>${esc(p.displayName)}</h2><p class="muted">${esc(me.email)}${me.role !== 'user' ? ` · ${esc(me.role)}` : ''}</p>
-    <label class="btn secondary" style="display:inline-block">${icon('camera')}Trocar foto<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
-    ${p.avatar ? '<button class="btn secondary" id="avatar-remove">Remover foto</button>' : ''}</div>
+    <div class="thumbs big">${(p.photos || []).map((ph, i) => `<span class="thumb-wrap"><img src="${esc(ph)}" alt="Foto ${i + 1}">${i === 0 ? '<small>principal</small>' : ''}<button class="thumb-x" data-photo-remove="${i}" aria-label="Remover foto ${i + 1}">×</button></span>`).join('')}</div>
+    <p class="muted">${(p.photos || []).length}/6 fotos · a primeira é a principal</p>
+    ${(p.photos || []).length < 6 ? `<label class="btn secondary" style="display:inline-block">${icon('camera')}Adicionar fotos<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label>` : ''}</div>
   <form class="card" id="f-profile"><h2>Editar perfil</h2>
     <label>Nome de exibição<input id="p-name" value="${esc(p.displayName)}" maxlength="60" required></label>
     <label>Bio<textarea id="p-bio" maxlength="500" rows="3" placeholder="Conte um pouco sobre você…">${esc(p.bio)}</textarea></label>
@@ -446,15 +454,21 @@ async function viewProfile() {
       state: $('#p-state').value, interests: $('#p-interests').value.split(',').map(s => s.trim()).filter(Boolean),
       availability: $('#p-avail').value, visible: $('#p-visible').checked, discoveryOptIn: $('#p-discovery').checked } });
     toast('Perfil salvo.'); show('profile'); };
-  $('#avatar-file').onchange = async e => {
-    const file = e.target.files[0]; if (!file) return;
+  const resizePhoto = async file => {
     const img = new Image(); img.src = URL.createObjectURL(file); await img.decode();
     const canvas = document.createElement('canvas'); const size = Math.min(img.width, img.height);
     canvas.width = canvas.height = 512;
     canvas.getContext('2d').drawImage(img, (img.width - size) / 2, (img.height - size) / 2, size, size, 0, 0, 512, 512);
-    await api('/api/me', { method: 'PUT', body: { avatar: canvas.toDataURL('image/jpeg', 0.82) } });
-    toast('Foto atualizada!'); show('profile'); };
-  $('#avatar-remove')?.addEventListener('click', async () => { await api('/api/me', { method: 'PUT', body: { avatar: null } }); show('profile'); });
+    return canvas.toDataURL('image/jpeg', 0.82);
+  };
+  $('#avatar-file')?.addEventListener('change', async e => {
+    const files = [...e.target.files].slice(0, 6 - (p.photos || []).length); if (!files.length) return;
+    const novas = []; for (const f of files) novas.push(await resizePhoto(f));
+    await api('/api/me', { method: 'PUT', body: { photos: [...(p.photos || []), ...novas] } });
+    toast(novas.length > 1 ? 'Fotos adicionadas!' : 'Foto adicionada!'); show('profile'); });
+  document.querySelectorAll('[data-photo-remove]').forEach(b => b.onclick = async () => {
+    const photos = (p.photos || []).filter((_, i) => i !== Number(b.dataset.photoRemove));
+    await api('/api/me', { method: 'PUT', body: { photos } }); toast('Foto removida.'); show('profile'); });
   $('#s-logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST', body: {} }); clearInterval(state.pollTimer); state.me = null; renderAuth(); };
   $('#s-password').onclick = () => { modal(`<h2>Alterar senha</h2>
     <label>Senha atual<input id="pw-cur" type="password"></label><label>Nova senha<input id="pw-next" type="password" minlength="8"></label>
