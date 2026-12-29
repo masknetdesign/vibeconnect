@@ -462,7 +462,7 @@ class CallSession {
     if (sig.generation && sig.generation < this.generation && sig.type !== 'ice') return; // obsoleto
     if (sig.generation) this.generation = Math.max(this.generation, sig.generation);
     try {
-      if (sig.type === 'offer') {
+      if (sig.type === 'offer') { stopRing();
         const collision = this.makingOffer || this.pc.signalingState !== 'stable';
         if (collision && !this.polite) return; // glare: chamador ignora, receptor aceita
         if (collision) await this.pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
@@ -472,7 +472,7 @@ class CallSession {
         await this.pc.setLocalDescription(answer);
         await this.sendSignal('answer', this.pc.localDescription.toJSON());
         this.setStatus('Conectando…');
-      } else if (sig.type === 'answer') {
+      } else if (sig.type === 'answer') { stopRing();
         if (this.pc.signalingState === 'have-local-offer') {
           await this.pc.setRemoteDescription(sig.payload);
           for (const c of this.iceQueue.splice(0)) await this.pc.addIceCandidate(c).catch(() => {});
@@ -496,7 +496,7 @@ class CallSession {
   }
   onConnState() {
     const s = this.pc.connectionState;
-    if (s === 'connected') { this.setStatus('Conectado'); this.markMedia();
+    if (s === 'connected') { stopRing(); this.setStatus('Conectado'); this.markMedia();
       api('/api/calls/connected', { method: 'POST', body: { callId: this.call.id } }).catch(() => {}); }
     else if (s === 'connecting') this.setStatus('Conectando…');
     else if (s === 'disconnected') { this.setStatus('Conexão instável — tentando recuperar…'); this.scheduleRecovery(); }
@@ -561,10 +561,11 @@ class CallSession {
 let ringCtx = null, ringTimer = null;
 function startRing(incoming) {
   stopRing();
-  try { ringCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const beep = () => { const o = ringCtx.createOscillator(), g = ringCtx.createGain();
-      o.frequency.value = incoming ? 880 : 440; g.gain.value = 0.05; o.connect(g).connect(ringCtx.destination);
-      o.start(); o.stop(ringCtx.currentTime + 0.35); };
+  try { const ctx = new (window.AudioContext || window.webkitAudioContext)(); ringCtx = ctx;
+    const beep = () => { if (ringCtx !== ctx || ctx.state === 'closed') return;
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = incoming ? 880 : 440; g.gain.value = 0.05; o.connect(g).connect(ctx.destination);
+      o.start(); o.stop(ctx.currentTime + 0.35); };
     beep(); ringTimer = setInterval(beep, incoming ? 1600 : 3000);
   } catch {}
 }
