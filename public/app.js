@@ -161,9 +161,9 @@ function personCard(p) {
       <button class="btn" data-act="like" data-id="${p.id}">${icon('heart')}${p.liked ? 'Curtido' : 'Curtir'}</button>
       <button class="btn secondary" data-act="favorite" data-id="${p.id}">${icon('star')}${p.favorite ? 'Favorito' : 'Favoritar'}</button>
       ${!p.mutual ? `<button class="btn secondary" data-act="superlike" data-id="${p.id}">Super curtida · 10 moedas</button>` : ''}
-      ${(p.mutual || p.canContact) ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
+      <button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
       <button class="btn secondary" data-act="audio" data-id="${p.id}">${icon('phone')}Voz</button>
-      <button class="btn secondary" data-act="video" data-id="${p.id}">${icon('video')}Vídeo</button>` : ''}
+      <button class="btn secondary" data-act="video" data-id="${p.id}">${icon('video')}Vídeo</button>
       <button class="btn secondary" data-act="more" data-id="${p.id}" data-name="${esc(p.displayName)}">•••</button>
     </div></article>`;
 }
@@ -181,6 +181,14 @@ function bindPersonActions(people, rerender) {
         const r = await api('/api/wallet/spend', { method: 'POST', body: { kind: 'superlike', targetId: p.id } });
         toast(r.mutual ? 'Super curtida enviada — e é mútua! Chat liberado.' : `Super curtida enviada. Saldo: ${r.balance} moedas.`);
         rerender();
+      } else if ((act === 'chat' || act === 'audio' || act === 'video') && !p.canContact) {
+        // sem mútua e sem saldo: oferece comprar moedas para liberar
+        modal(`<h2>Libere chat e chamadas</h2>
+          <p>Para conversar com ${esc(p.displayName)} sem curtida mútua, você precisa de saldo de moedas na carteira. Com qualquer saldo, chat, voz e vídeo ficam liberados.</p>
+          <button class="btn block" id="m-buy-coins">Comprar moedas</button>
+          <button class="btn secondary block" data-close>Agora não</button>`);
+        $('#m-buy-coins').onclick = () => { closeModal(); show('profile');
+          setTimeout(() => document.querySelector('#wallet')?.scrollIntoView({ behavior: 'smooth' }), 350); };
       } else if (act === 'chat') openChatWith(p);
       else if (act === 'audio' || act === 'video') startCall(p, act);
       else if (act === 'more') modal(`<h2>${esc(p.displayName)}</h2>
