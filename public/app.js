@@ -119,6 +119,12 @@ function renderAuth(mode = 'login', note = '') {
 
 // ---------- app shell ----------
 function enterApp(view = 'home') {
+  const pay = new URLSearchParams(location.search).get('pagamento');
+  if (pay) { history.replaceState({}, '', '/');
+    setTimeout(() => toast(pay === 'ok' ? 'Pagamento aprovado! As moedas entram em instantes — confira em Perfil → Carteira.'
+      : pay === 'pendente' ? 'Pagamento pendente. Assim que confirmar, as moedas entram na carteira.'
+      : 'Pagamento não concluído. Nenhuma cobrança foi feita.'), 600);
+    view = 'profile'; }
   $('#topbar').hidden = false; $('#bottomnav').hidden = false;
   document.querySelectorAll('#bottomnav button').forEach(b => b.onclick = () => show(b.dataset.view));
   connectEvents(); refreshBadges(); checkPendingCall();
@@ -154,6 +160,7 @@ function personCard(p) {
     <div class="actions">
       <button class="btn" data-act="like" data-id="${p.id}">${icon('heart')}${p.liked ? 'Curtido' : 'Curtir'}</button>
       <button class="btn secondary" data-act="favorite" data-id="${p.id}">${icon('star')}${p.favorite ? 'Favorito' : 'Favoritar'}</button>
+      ${!p.mutual ? `<button class="btn secondary" data-act="superlike" data-id="${p.id}">Super curtida · 10 moedas</button>` : ''}
       ${p.mutual ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
       <button class="btn secondary" data-act="audio" data-id="${p.id}">${icon('phone')}Voz</button>
       <button class="btn secondary" data-act="video" data-id="${p.id}">${icon('video')}Vídeo</button>` : ''}
@@ -169,6 +176,10 @@ function bindPersonActions(people, rerender) {
         const active = act === 'like' ? !p.liked : !p.favorite;
         const r = await api(`/api/people/${p.id}/${act}`, { method: 'POST', body: { active } });
         toast(act === 'like' && r.mutual ? `Conexão mútua com ${p.displayName}. Chat e chamadas liberados.` : active ? 'Feito!' : 'Removido.');
+        rerender();
+      } else if (act === 'superlike') {
+        const r = await api('/api/wallet/spend', { method: 'POST', body: { kind: 'superlike', targetId: p.id } });
+        toast(r.mutual ? 'Super curtida enviada — e é mútua! Chat liberado.' : `Super curtida enviada. Saldo: ${r.balance} moedas.`);
         rerender();
       } else if (act === 'chat') openChatWith(p);
       else if (act === 'audio' || act === 'video') startCall(p, act);
@@ -281,9 +292,51 @@ async function viewCalls() {
     if (p) startCall(p, b.dataset.kind); else toast('Essa pessoa não é mais sua conexão mútua.');
   });
 }
+
+async function walletCardHtml() {
+  let w; try { w = await api('/api/wallet'); } catch { return ''; }
+  if (!w.enabled && !w.balance) return '';
+  const fmt = c => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const perk = k => w.perks.find(x => x.kind === k);
+  return `<div class="card" id="wallet"><h2>Carteira</h2>
+    <p><strong>${w.balance} moedas</strong></p>
+    ${w.enabled ? `<div class="row wrap">${w.packages.map(pkg =>
+      `<button class="btn secondary" data-buy="${pkg.id}">${pkg.coins} moedas · ${fmt(pkg.amountCents)}</button>`).join('')}</div>
+    <p class="muted">Pagamento via Mercado Pago (Pix ou cartão). Moedas são para uso no app, sem saque.</p>
+    <div class="row wrap">
+      <button class="btn secondary" data-spend="boost" ${perk('boost') ? 'disabled' : ''}>${perk('boost') ? 'Destaque ativo' : `Destacar perfil 24h · ${w.costs.boost} moedas`}</button>
+      <button class="btn secondary" data-spend="reveal">${perk('reveal') ? 'Ver quem me curtiu' : `Ver quem me curtiu · ${w.costs.reveal} moedas`}</button>
+    </div>` : '<p class="muted">Loja de moedas em breve.</p>'}
+    ${w.ledger.length ? `<h3>Extrato</h3>${w.ledger.slice(0, 8).map(l =>
+      `<div class="row"><span class="grow">${esc({ purchase: 'Compra de moedas', refund: 'Estorno', boost: 'Destaque 24h', superlike: 'Super curtida', reveal: 'Ver quem curtiu' }[l.kind] || l.kind)}</span><span>${l.delta > 0 ? '+' : ''}${l.delta}</span></div>`).join('')}` : ''}
+  </div>`;
+}
+function bindWallet() {
+  document.querySelectorAll('[data-buy]').forEach(b => b.onclick = async () => {
+    try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buy } });
+      location.href = r.checkoutUrl; } catch (e) { toast(e.message); } });
+  document.querySelectorAll('[data-spend]').forEach(b => b.onclick = async () => {
+    try {
+      if (b.dataset.spend === 'reveal') {
+        try { const r = await api('/api/wallet/likes-me'); return showLikesMe(r.people); } catch {}
+      }
+      const r = await api('/api/wallet/spend', { method: 'POST', body: { kind: b.dataset.spend } });
+      toast(`Feito! Saldo: ${r.balance} moedas.`);
+      if (b.dataset.spend === 'reveal') { const r2 = await api('/api/wallet/likes-me'); showLikesMe(r2.people); }
+      else show('profile');
+    } catch (e) { toast(e.message); } });
+}
+function showLikesMe(people) {
+  modal(`<h2>Quem te curtiu</h2>${people.length
+    ? people.map(p => `<div class="row">${avatarHtml(p, true)}<span class="grow">${esc(p.displayName)}${p.mutual ? ' · conexão mútua' : ''}</span></div>`).join('')
+    : '<p class="muted">Ninguém ainda. Seu destaque pode ajudar.</p>'}
+    <button class="btn block" data-close>Fechar</button>`);
+}
+
 async function viewProfile() {
   const me = await api('/api/me'); state.me = me; const p = me.profile;
   const { favorites, blocked } = await api('/api/connections');
+  const walletHtml = await walletCardHtml();
   $('#main').innerHTML = `<h1>Meu perfil</h1><div class="card">${avatarHtml(p)}
     <h2>${esc(p.displayName)}</h2><p class="muted">${esc(me.email)}${me.role !== 'user' ? ` · ${esc(me.role)}` : ''}</p>
     <label class="btn secondary" style="display:inline-block">${icon('camera')}Trocar foto<input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" hidden></label>
@@ -301,6 +354,7 @@ async function viewProfile() {
     <label class="check"><input type="checkbox" id="p-visible" ${p.visible ? 'checked' : ''}><span>Perfil visível</span></label>
     <label class="check"><input type="checkbox" id="p-discovery" ${p.discoveryOptIn ? 'checked' : ''}><span>Aparecer na descoberta</span></label>
     <button class="btn block">Salvar perfil</button></form>
+  ${walletHtml}
   ${favorites.length ? `<h2>Favoritos</h2><div class="grid">${favorites.map(personCard).join('')}</div>` : ''}
   ${blocked.length ? `<div class="card"><h2>Bloqueados</h2>${blocked.map(b => `<div class="row">${avatarHtml(b, true)}<span class="grow">${esc(b.displayName)}</span><button class="btn secondary" data-unblock="${b.id}">Desbloquear</button></div>`).join('')}</div>` : ''}
   <div class="card"><h2>Configurações e privacidade</h2>
@@ -313,6 +367,7 @@ async function viewProfile() {
     <button class="btn danger block" id="s-delete">Excluir minha conta</button>
     <p class="muted">Ajuda: bloqueio e denúncia estão no botão “•••” de cada perfil. Chamadas não são gravadas.</p></div>`;
   bindPersonActions(favorites, () => show('profile'));
+  bindWallet();
   document.querySelectorAll('[data-legal]').forEach(b => b.onclick = () => showLegal(b.dataset.legal));
   document.querySelectorAll('[data-unblock]').forEach(b => b.onclick = async () => {
     await api(`/api/people/${b.dataset.unblock}/block`, { method: 'POST', body: { active: false } }); toast('Desbloqueado(a).'); show('profile'); });
