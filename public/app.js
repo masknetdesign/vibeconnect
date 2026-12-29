@@ -177,6 +177,35 @@ $('#btn-notifications').onclick = async () => {
   <button class="btn block" data-close>Fechar</button>`);
   await api('/api/notifications/read', { method: 'POST', body: {} }); refreshBadges();
 };
+function openPhotoViewer(photos, start = 0) {
+  let i = start, scale = 1, tx = 0, ty = 0;
+  const el = document.createElement('div'); el.className = 'photo-viewer';
+  el.innerHTML = `<button class="pv-close" aria-label="Fechar">×</button>
+    ${photos.length > 1 ? '<button class="pv-prev" aria-label="Anterior">‹</button><button class="pv-next" aria-label="Próxima">›</button>' : ''}
+    <img alt="Foto ampliada">
+    <div class="pv-bar"><button class="pv-zoom">Ampliar</button><span class="pv-count"></span></div>`;
+  document.body.appendChild(el);
+  const img = el.querySelector('img'), count = el.querySelector('.pv-count'), zoomBtn = el.querySelector('.pv-zoom');
+  const render = () => { img.src = photos[i]; count.textContent = `${i + 1}/${photos.length}`;
+    img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+    zoomBtn.textContent = scale > 1 ? 'Reduzir' : 'Ampliar'; };
+  const setScale = v => { scale = v; if (scale === 1) { tx = ty = 0; } render(); };
+  zoomBtn.onclick = () => setScale(scale > 1 ? 1 : 2.2);
+  img.ondblclick = () => setScale(scale > 1 ? 1 : 2.2);
+  let lastTap = 0;
+  img.addEventListener('touchend', e => { const now = Date.now();
+    if (now - lastTap < 300) { e.preventDefault(); setScale(scale > 1 ? 1 : 2.2); } lastTap = now; });
+  let drag = null;
+  img.addEventListener('pointerdown', e => { if (scale > 1) drag = { x: e.clientX - tx, y: e.clientY - ty }; });
+  img.addEventListener('pointermove', e => { if (drag) { tx = e.clientX - drag.x; ty = e.clientY - drag.y; render(); } });
+  img.addEventListener('pointerup', () => drag = null);
+  el.querySelector('.pv-close').onclick = () => el.remove();
+  el.onclick = e => { if (e.target === el) el.remove(); };
+  const prev = el.querySelector('.pv-prev'), next = el.querySelector('.pv-next');
+  if (prev) prev.onclick = () => { i = (i - 1 + photos.length) % photos.length; setScale(1); };
+  if (next) next.onclick = () => { i = (i + 1) % photos.length; setScale(1); };
+  render();
+}
 function personCard(p) {
   const photos = p.photos?.length ? p.photos : (p.avatar ? [p.avatar] : []);
   return `<article class="card person">${avatarHtml(p)}
@@ -201,6 +230,16 @@ function bindPersonActions(people, rerender) {
     const card = t.closest('.person'); const main = card?.querySelector('img.avatar');
     if (main) main.src = t.dataset.photo;
     card?.querySelectorAll('.thumb').forEach(x => x.classList.toggle('on', x === t));
+  });
+  document.querySelectorAll('.person img.avatar').forEach(img => {
+    img.style.cursor = 'zoom-in'; img.title = 'Toque para ampliar';
+    img.onclick = () => {
+      const card = img.closest('.person');
+      const thumbs = [...card.querySelectorAll('[data-photo]')];
+      const photos = thumbs.length ? thumbs.map(t => t.dataset.photo) : [img.src];
+      const idx = Math.max(0, photos.indexOf(img.src));
+      openPhotoViewer(photos, idx);
+    };
   });
   const byId = Object.fromEntries(people.map(p => [p.id, p]));
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
@@ -466,6 +505,8 @@ async function viewProfile() {
     const novas = []; for (const f of files) novas.push(await resizePhoto(f));
     await api('/api/me', { method: 'PUT', body: { photos: [...(p.photos || []), ...novas] } });
     toast(novas.length > 1 ? 'Fotos adicionadas!' : 'Foto adicionada!'); show('profile'); });
+  document.querySelectorAll('.thumbs.big .thumb-wrap img').forEach((img, i) => {
+    img.style.cursor = 'zoom-in'; img.onclick = () => openPhotoViewer(p.photos || [], i); });
   document.querySelectorAll('[data-photo-remove]').forEach(b => b.onclick = async () => {
     const photos = (p.photos || []).filter((_, i) => i !== Number(b.dataset.photoRemove));
     await api('/api/me', { method: 'PUT', body: { photos } }); toast('Foto removida.'); show('profile'); });
