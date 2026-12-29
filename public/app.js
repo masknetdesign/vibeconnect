@@ -302,6 +302,7 @@ async function walletCardHtml() {
     <p><strong>${w.balance} moedas</strong></p>
     ${w.enabled ? `<div class="row wrap">${w.packages.map(pkg =>
       `<button class="btn secondary" data-buy="${pkg.id}">${pkg.coins} moedas · ${fmt(pkg.amountCents)}</button>`).join('')}</div>
+    <p class="muted">Toque num pacote para pagar com Pix aqui mesmo, ou <button class="linklike" id="buy-card">pagar com cartão</button>.</p>
     <p class="muted">Pagamento via Mercado Pago (Pix ou cartão). Moedas são para uso no app, sem saque.</p>
     <div class="row wrap">
       <button class="btn secondary" data-spend="boost" ${perk('boost') ? 'disabled' : ''}>${perk('boost') ? 'Destaque ativo' : `Destacar perfil 24h · ${w.costs.boost} moedas`}</button>
@@ -311,10 +312,40 @@ async function walletCardHtml() {
       `<div class="row"><span class="grow">${esc({ purchase: 'Compra de moedas', refund: 'Estorno', boost: 'Destaque 24h', superlike: 'Super curtida', reveal: 'Ver quem curtiu' }[l.kind] || l.kind)}</span><span>${l.delta > 0 ? '+' : ''}${l.delta}</span></div>`).join('')}` : ''}
   </div>`;
 }
+
+function showPix(pix) {
+  modal(`<h2>Pagar com Pix</h2>
+    ${pix.qrImage ? `<img alt="QR Code Pix" style="display:block;margin:12px auto;max-width:240px;width:100%" src="data:image/png;base64,${pix.qrImage}">` : ''}
+    <p class="muted">Escaneie o QR Code ou copie o código abaixo. Vale por ${pix.expiresInMinutes} minutos. Assim que o Pix confirmar, as moedas entram na carteira automaticamente.</p>
+    <label>Código Pix copia e cola<textarea id="pix-code" rows="4" readonly>${esc(pix.qrCode)}</textarea></label>
+    <button class="btn block" id="pix-copy">Copiar código Pix</button>
+    <button class="btn secondary block" data-close>Fechar</button>`);
+  $('#pix-copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(pix.qrCode); toast('Código Pix copiado.'); }
+    catch { $('#pix-code').select(); document.execCommand('copy'); toast('Código Pix copiado.'); } };
+  const before = null; let tries = 0;
+  const iv = setInterval(async () => {
+    if (++tries > 60 || !$('#pix-code')) return clearInterval(iv);
+    try { const w = await api('/api/wallet');
+      if (w.ledger.some(l => l.kind === 'purchase' && Date.now() - Date.parse(l.created_at) < 35 * 60000)) {
+        clearInterval(iv); closeModal(); toast(`Pagamento confirmado! Saldo: ${w.balance} moedas.`); show('profile'); } } catch {}
+  }, 5000);
+}
+
 function bindWallet() {
   document.querySelectorAll('[data-buy]').forEach(b => b.onclick = async () => {
-    try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buy } });
-      location.href = r.checkoutUrl; } catch (e) { toast(e.message); } });
+    try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buy, method: 'pix' } });
+      showPix(r.pix); } catch (e) { toast(e.message); } });
+  $('#buy-card')?.addEventListener('click', () => {
+    modal(`<h2>Pagar com cartão</h2><p class="muted">Escolha o pacote — o pagamento abre no Mercado Pago.</p>
+      ${['p50|50 moedas · R$ 4,90', 'p150|150 moedas · R$ 12,90', 'p400|400 moedas · R$ 29,90'].map(x => {
+        const [id, label] = x.split('|');
+        return `<button class="btn secondary block" data-buy-card="${id}">${label}</button>`; }).join('')}
+      <button class="btn block" data-close>Cancelar</button>`);
+    document.querySelectorAll('[data-buy-card]').forEach(b => b.onclick = async () => {
+      try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buyCard } });
+        location.href = r.checkoutUrl; } catch (e) { toast(e.message); } });
+  });
   document.querySelectorAll('[data-spend]').forEach(b => b.onclick = async () => {
     try {
       if (b.dataset.spend === 'reveal') {
