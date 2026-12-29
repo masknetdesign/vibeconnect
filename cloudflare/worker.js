@@ -145,9 +145,21 @@ export default {
         }
         const paymentId = String(body?.data?.id || '');
         if (!paymentId || !env.MP_ACCESS_TOKEN) return json({ ok: true });
-        // 2) nunca confiar no corpo: busca o pagamento na API do MP
-        const { ok, data: pay } = await mpFetch(`/v1/payments/${encodeURIComponent(paymentId)}`);
-        if (!ok) return json({ ok: true });
+        // 2) nunca confiar no corpo: busca na API do MP (order ou payment)
+        let pay;
+        if (body?.type === 'order' || paymentId.startsWith('ORD')) {
+          const { ok, data } = await mpFetch(`/v1/orders/${encodeURIComponent(paymentId)}`);
+          if (!ok) return json({ ok: true });
+          pay = { external_reference: data.external_reference,
+            transaction_amount: Number(data.total_amount),
+            status: data.status === 'processed' ? 'approved'
+              : ['refunded', 'charged_back', 'cancelled', 'canceled'].includes(data.status) ? data.status
+              : data.status };
+        } else {
+          const { ok, data } = await mpFetch(`/v1/payments/${encodeURIComponent(paymentId)}`);
+          if (!ok) return json({ ok: true });
+          pay = data;
+        }
         const order = await first('SELECT * FROM coin_orders WHERE id=?', String(pay.external_reference || '')).catch(() => null);
         if (!order) return json({ ok: true });
         if (pay.status === 'approved' && Math.round(Number(pay.transaction_amount) * 100) === order.amount_cents) {
@@ -613,27 +625,30 @@ export default {
         await run('INSERT INTO coin_orders(id,user_id,package_id,coins,amount_cents,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
           orderId, me.id, pkg.id, pkg.coins, pkg.amountCents, 'pending', now(), now());
         if (body.method === 'pix') {
-          // Pix direto pela API: QR/copia-e-cola dentro do app, sem checkout hospedado.
-          const { ok, data } = await mpFetch('/v1/payments', { method: 'POST',
+          // Pix pela API de Orders (Checkout Transparente): aceita token de
+          // teste e de produção; a API de Pagamentos antiga recusava o de teste.
+          const amount = (pkg.amountCents / 100).toFixed(2);
+          const { ok, data } = await mpFetch('/v1/orders', { method: 'POST',
             headers: { 'x-idempotency-key': orderId },
             body: JSON.stringify({
-              transaction_amount: pkg.amountCents / 100,
-              description: `VibeConnect — ${pkg.label}`,
-              payment_method_id: 'pix',
+              type: 'online',
               external_reference: orderId,
-              notification_url: `${origin}/api/payments/mp/webhook`,
-              // MP exige offset explícito neste campo; 'Z' é recusado
-              date_of_expiration: new Date(Date.now() + 30 * 60000 - 3 * 3600e3).toISOString().replace('Z', '-03:00'),
-              payer: { email: me.email } }) });
-          const tx = data?.point_of_interaction?.transaction_data;
-          if (!ok || !tx?.qr_code) {
+              total_amount: amount,
+              expiration_time: 'PT30M',
+              payer: { email: me.email,
+                // no sandbox, APRO simula aprovação automática do Pix de teste
+                first_name: env.MP_SANDBOX === '1' ? 'APRO' : (await profileOf(me.id))?.display_name?.split(' ')[0] || 'Cliente' },
+              transactions: { payments: [{ amount,
+                payment_method: { id: 'pix', type: 'bank_transfer' } }] } }) });
+          const pm = data?.transactions?.payments?.[0]?.payment_method;
+          if (!ok || !pm?.qr_code) {
             await run("UPDATE coin_orders SET status='failed',updated_at=? WHERE id=?", now(), orderId);
             const detail = data?.message || data?.cause?.[0]?.description || data?.error || '';
             return err(502, `Não foi possível gerar o Pix agora.${detail ? ' Mercado Pago: ' + String(detail).slice(0, 160) : ''}`);
           }
           await run('UPDATE coin_orders SET mp_payment_id=?,updated_at=? WHERE id=?', String(data.id), now(), orderId);
-          return json({ orderId, pix: { qrCode: tx.qr_code, qrImage: tx.qr_code_base64 || null,
-            ticketUrl: tx.ticket_url || null, expiresInMinutes: 30 } });
+          return json({ orderId, pix: { qrCode: pm.qr_code, qrImage: pm.qr_code_base64 || null,
+            ticketUrl: pm.ticket_url || null, expiresInMinutes: 30 } });
         }
         const { ok, data } = await mpFetch('/checkout/preferences', { method: 'POST',
           headers: { 'x-idempotency-key': orderId },
