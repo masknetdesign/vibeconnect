@@ -152,7 +152,7 @@ async function openBuyCoins() {
   if (!w.enabled) return toast('Loja de moedas em breve.');
   const fmt = c => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
   modal(`<h2>Comprar moedas</h2>
-    <p class="muted">Saldo atual: <strong>${w.balance} moedas</strong>. Com saldo, chat, voz e vídeo ficam liberados sem curtida mútua.</p>
+    <p class="muted">Saldo atual: <strong>${w.balance} moedas</strong>. Sem curtida mútua: conversa 5 moedas, áudio 2/min, vídeo 5/min. Com mútua, tudo grátis.</p>
     <div class="wallet-packages">${w.packages.map(pkg =>
       `<button class="btn secondary wallet-pack" data-buy-popup="${pkg.id}"><strong>${pkg.coins} moedas</strong><span>${fmt(pkg.amountCents)}</span></button>`).join('')}</div>
     <p class="muted">Toque num pacote para pagar com Pix aqui mesmo, ou <button class="linklike" id="buy-card-popup">pagar com cartão</button>.</p>
@@ -208,10 +208,11 @@ function bindPersonActions(people, rerender) {
         const r = await api('/api/wallet/spend', { method: 'POST', body: { kind: 'superlike', targetId: p.id } });
         toast(r.mutual ? 'Super curtida enviada — e é mútua! Chat liberado.' : `Super curtida enviada. Saldo: ${r.balance} moedas.`);
         rerender();
-      } else if ((act === 'chat' || act === 'audio' || act === 'video') && !p.canContact) {
-        // sem mútua e sem saldo: oferece comprar moedas para liberar
+      } else if ((act === 'chat' || act === 'audio' || act === 'video') && !p.mutual
+          && (p.viewerBalance || 0) < { chat: 5, audio: 2, video: 5 }[act]) {
+        // sem mútua e sem saldo suficiente: oferece comprar moedas
         modal(`<h2>Libere chat e chamadas</h2>
-          <p>Para conversar com ${esc(p.displayName)} sem curtida mútua, você precisa de saldo de moedas na carteira. Com qualquer saldo, chat, voz e vídeo ficam liberados.</p>
+          <p>Com curtida mútua é grátis. Sem mútua: abrir conversa custa <strong>5 moedas</strong>, áudio <strong>2 moedas/min</strong> e vídeo <strong>5 moedas/min</strong>. Seu saldo: ${p.viewerBalance || 0} moedas.</p>
           <button class="btn block" id="m-buy-coins">Comprar moedas</button>
           <button class="btn secondary block" data-close>Agora não</button>`);
         $('#m-buy-coins').onclick = () => openBuyCoins();
@@ -345,7 +346,7 @@ async function walletCardHtml() {
       <button class="btn secondary" data-spend="reveal">${perk('reveal') ? 'Ver quem me curtiu' : `Ver quem me curtiu · ${w.costs.reveal} moedas`}</button>
     </div>` : '<p class="muted">Loja de moedas em breve.</p>'}
     ${w.ledger.length ? `<h3>Extrato</h3>${w.ledger.slice(0, 8).map(l =>
-      `<div class="row"><span class="grow">${esc({ purchase: 'Compra de moedas', refund: 'Estorno', boost: 'Destaque 24h', superlike: 'Super curtida', reveal: 'Ver quem curtiu' }[l.kind] || l.kind)}</span><span>${l.delta > 0 ? '+' : ''}${l.delta}</span></div>`).join('')}` : ''}
+      `<div class="row"><span class="grow">${esc({ purchase: 'Compra de moedas', refund: 'Estorno', boost: 'Destaque 24h', superlike: 'Super curtida', reveal: 'Ver quem curtiu', chat_unlock: 'Abrir conversa', call_audio: 'Chamada de áudio (min)', call_video: 'Chamada de vídeo (min)' }[l.kind] || l.kind)}</span><span>${l.delta > 0 ? '+' : ''}${l.delta}</span></div>`).join('')}` : ''}
   </div>`;
 }
 
