@@ -116,13 +116,18 @@ export default {
         { id: 'p400', coins: 400, amountCents: 2990, label: '400 moedas' }];
       const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20 };
       const coinsEnabled = () => env.COINS_ENABLED === '1' && !!env.MP_ACCESS_TOKEN;
-      const coinBalance = async userId =>
-        (await first('SELECT COALESCE(SUM(delta),0) n FROM coin_ledger WHERE user_id=?', userId).catch(() => null))?.n || 0;
+      const balanceCache = new Map();
+      const coinBalance = async userId => {
+        if (!balanceCache.has(userId))
+          balanceCache.set(userId, (await first('SELECT COALESCE(SUM(delta),0) n FROM coin_ledger WHERE user_id=?', userId).catch(() => null))?.n || 0);
+        return balanceCache.get(userId);
+      };
       async function spendCoins(userId, cost, kind, ref) {
         // débito atômico: só lança se o saldo cobre; ref único evita gasto duplo
         const info = await run(`INSERT INTO coin_ledger(id,user_id,delta,kind,ref,created_at)
           SELECT ?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(delta),0) FROM coin_ledger WHERE user_id=?)>=?`,
           uid(), userId, -cost, kind, ref, now(), userId, cost).catch(() => null);
+        if (info && info.meta && info.meta.changes) balanceCache.delete(userId);
         return !!(info && info.meta && info.meta.changes);
       }
       async function mpFetch(pathname, opts = {}) {
@@ -404,7 +409,7 @@ export default {
         rows.sort((a, b) => (boosted.has(b.user_id) - boosted.has(a.user_id)) || JSON.parse(b.interests).filter(i => myInterests.includes(i.toLowerCase())).length
           - JSON.parse(a.interests).filter(i => myInterests.includes(i.toLowerCase())).length);
         const people = [];
-        for (const r of rows.slice((page - 1) * per, page * per)) people.push(await publicProfile(r, me.id));
+        people.push(...await Promise.all(rows.slice((page - 1) * per, page * per).map(r => publicProfile(r, me.id))));
         return json({ page, total: rows.length, people });
       }
       const social = p.match(/^\/api\/people\/([\w-]+)\/(like|favorite|block|report)$/);
@@ -456,7 +461,7 @@ export default {
           AND EXISTS(SELECT 1 FROM likes b WHERE b.from_id=p.user_id AND b.to_id=?)
           AND NOT EXISTS(SELECT 1 FROM blocks bl WHERE (bl.from_id=? AND bl.to_id=p.user_id) OR (bl.from_id=p.user_id AND bl.to_id=?))`,
           me.id, me.id, me.id, me.id);
-        const connections = []; for (const r of rows) connections.push(await publicProfile(r, me.id));
+        const connections = await Promise.all(rows.map(r => publicProfile(r, me.id)));
         const favRows = await all('SELECT to_id FROM favorites WHERE from_id=?', me.id);
         const favorites = [];
         for (const r of favRows) { const pr = await profileOf(r.to_id);
@@ -712,7 +717,7 @@ export default {
           AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.from_id=? AND b.to_id=l.from_id) OR (b.from_id=l.from_id AND b.to_id=?))
           ORDER BY l.created_at DESC LIMIT 50`, me.id, me.id, me.id);
         const people = [];
-        for (const r of rows) people.push(await publicProfile(r, me.id));
+        people.push(...await Promise.all(rows.map(r => publicProfile(r, me.id))));
         return json({ people, until: perk.until });
       }
       // ---------- NOTIFICATIONS ----------
