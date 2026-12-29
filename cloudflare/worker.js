@@ -104,7 +104,8 @@ export default {
           online: !!(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) < 180000),
           liked, likesMe, mutual: liked && likesMe, favorite: fav,
           // chat/chamada liberados por curtida mútua OU saldo de moedas
-          canContact: (liked && likesMe) || (viewerId ? (await coinBalance(viewerId)) > 0 : false) };
+          canContact: (liked && likesMe) || (viewerId ? (await coinBalance(viewerId)) > 0 : false),
+          viewerBalance: viewerId ? await coinBalance(viewerId) : 0 };
       }
       const notify = (userId, type, title, text, data = {}) =>
         run('INSERT INTO notifications VALUES(?,?,?,?,?,?,NULL,?)', uid(), userId, type, title, text, JSON.stringify(data), now());
@@ -114,7 +115,7 @@ export default {
         { id: 'p50', coins: 50, amountCents: 490, label: '50 moedas' },
         { id: 'p150', coins: 150, amountCents: 1290, label: '150 moedas' },
         { id: 'p400', coins: 400, amountCents: 2990, label: '400 moedas' }];
-      const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20 };
+      const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20, chat: 5, audioMinute: 2, videoMinute: 5 };
       const coinsEnabled = () => env.COINS_ENABLED === '1' && !!env.MP_ACCESS_TOKEN;
       const balanceCache = new Map();
       const coinBalance = async userId => {
@@ -129,6 +130,23 @@ export default {
           uid(), userId, -cost, kind, ref, now(), userId, cost).catch(() => null);
         if (info && info.meta && info.meta.changes) balanceCache.delete(userId);
         return !!(info && info.meta && info.meta.changes);
+      }
+      async function billCall(c) {
+        // cobra do chamador cada minuto iniciado após o aceite; saldo insuficiente encerra
+        if (!c || !c.coin_rate || !c.answered_at || ['ended','rejected','missed','cancelled'].includes(c.status)) return c;
+        const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(c.answered_at)) / 60000));
+        let billed = c.billed_minutes || 0;
+        while (billed < minutes) {
+          const okSpend = await spendCoins(c.caller_id, c.coin_rate,
+            c.kind === 'video' ? 'call_video' : 'call_audio', `call:${c.id}:${billed + 1}`);
+          if (!okSpend) {
+            await run("UPDATE calls SET status='ended',ended_at=?,end_reason='no_balance' WHERE id=?", now(), c.id).catch(() => {});
+            return await first('SELECT * FROM calls WHERE id=?', c.id);
+          }
+          billed++;
+          await run('UPDATE calls SET billed_minutes=? WHERE id=?', billed, c.id).catch(() => {});
+        }
+        return { ...c, billed_minutes: billed };
       }
       async function mpFetch(pathname, opts = {}) {
         const base = env.MP_API_BASE || 'https://api.mercadopago.com';
@@ -479,8 +497,16 @@ export default {
         const target = String(body.to || '');
         if (!(await profileOf(target)) || target === me.id) return err(404, 'Pessoa não encontrada.');
         if (await blockedEither(me.id, target)) return err(403, 'Conversa indisponível (bloqueio ativo).');
-        if (!(await mutual(me.id, target)) && (await coinBalance(me.id)) <= 0)
-          return err(403, 'Curta mutuamente ou tenha saldo de moedas para conversar.');
+        if (!(await mutual(me.id, target))) {
+          const existing = await convFor(me.id, target, false);
+          const unlocked = existing && await first(
+            "SELECT 1 x FROM coin_ledger WHERE kind='chat_unlock' AND ref IN (?,?)",
+            `chat:${me.id}:${target}`, `chat:${target}:${me.id}`).catch(() => null);
+          if (!unlocked) {
+            if (!(await spendCoins(me.id, COIN_COSTS.chat, 'chat_unlock', `chat:${me.id}:${target}`)))
+              return err(402, `Saldo insuficiente: abrir conversa sem curtida mútua custa ${COIN_COSTS.chat} moedas.`);
+          }
+        }
         const c = await convFor(me.id, target, true);
         return json({ conversationId: c.id });
       }
@@ -546,17 +572,19 @@ export default {
         const target = String(body.to || ''), kind = body.kind === 'video' ? 'video' : 'audio';
         if (!(await profileOf(target)) || target === me.id) return err(404, 'Pessoa não encontrada.');
         if (await blockedEither(me.id, target)) return err(403, 'Chamada indisponível (bloqueio ativo).');
-        if (!(await mutual(me.id, target)) && (await coinBalance(me.id)) <= 0)
-          return err(403, 'Curta mutuamente ou tenha saldo de moedas para chamar.');
+        const coinRate = (await mutual(me.id, target)) ? 0
+          : kind === 'video' ? COIN_COSTS.videoMinute : COIN_COSTS.audioMinute;
+        if (coinRate && (await coinBalance(me.id)) < coinRate)
+          return err(402, `Saldo insuficiente: ${kind === 'video' ? 'vídeo' : 'áudio'} sem curtida mútua custa ${coinRate} moedas/min.`);
         const busy = await first(`SELECT 1 x FROM calls WHERE status IN('ringing','accepted','connecting','connected')
           AND (caller_id IN(?,?) OR callee_id IN(?,?))`, me.id, target, me.id, target);
         if (busy) return err(409, 'Um de vocês já está em chamada.');
         const call = { id: uid(), caller_id: me.id, callee_id: target, kind, status: 'ringing', generation: 1,
           created_at: now(), expires_at: new Date(Date.now() + 45000).toISOString() };
-        await run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?)',
-          call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at, call.created_at).catch(async () =>
-          run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)',
-            call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at));
+        await run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at,last_activity_at,coin_rate,billed_minutes) VALUES(?,?,?,?,?,?,?,?,?,?,0)',
+          call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at, call.created_at, coinRate).catch(async () =>
+          run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?)',
+            call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at, call.created_at));
         await notify(target, 'call', 'Chamada recebida',
           `${(await profileOf(me.id)).display_name} está te chamando (${kind === 'video' ? 'vídeo' : 'voz'}).`, { callId: call.id });
         return json({ call: pubCall(call, me.id) }, 201);
@@ -579,7 +607,8 @@ export default {
         const c = await first('SELECT * FROM calls WHERE id=? AND (caller_id=? OR callee_id=?)', String(body.callId || ''), me.id, me.id);
         if (!c) return err(404, 'Chamada não encontrada.');
         if (['accepted', 'connecting'].includes(c.status)) await run("UPDATE calls SET status='connected' WHERE id=?", c.id);
-        return json({ ok: true });
+        const billedCall = await billCall({ ...c, status: 'connected' });
+        return json({ ok: true, call: pubCall(billedCall, me.id) });
       }
       const callMatch = p.match(/^\/api\/calls\/([\w-]+)\/(accept|reject|cancel|end|signals)$/);
       if (callMatch) {
@@ -589,9 +618,10 @@ export default {
         const other = c.caller_id === me.id ? c.callee_id : c.caller_id;
         if (action === 'signals' && m === 'GET') {
           await run('UPDATE calls SET last_activity_at=? WHERE id=?', now(), cid).catch(() => {});
+          const billedCall = await billCall(c);
           const after = Number(url.searchParams.get('after') || 0);
           const rows = await all('SELECT * FROM call_signals WHERE call_id=? AND sender_id<>? AND id>? ORDER BY id LIMIT 100', cid, me.id, after);
-          return json({ call: pubCall(c, me.id),
+          return json({ call: pubCall(billedCall, me.id),
             signals: rows.map(r => ({ seq: r.id, type: r.type, payload: JSON.parse(r.payload), generation: r.generation, at: r.created_at })) });
         }
         if (action === 'signals' && m === 'POST') {
@@ -621,6 +651,7 @@ export default {
         if (t.who === 'caller' && c.caller_id !== me.id) return err(403, 'Só quem chamou pode cancelar.');
         if (c.status === t.to) return json({ call: pubCall(c, me.id), deduplicated: true });
         if (!t.from.includes(c.status)) return err(409, `Chamada está "${c.status}" e não pode ir para "${t.to}".`);
+        if (action === 'end') await billCall(c);
         await run(`UPDATE calls SET status=?,answered_at=CASE WHEN ?='accepted' THEN ? ELSE answered_at END,
           ended_at=CASE WHEN ? IN('rejected','cancelled','ended') THEN ? ELSE ended_at END,end_reason=? WHERE id=?`,
           t.to, t.to, now(), t.to, now(), action, cid);
