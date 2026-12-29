@@ -138,13 +138,12 @@ async function show(view) {
   catch (e) { $('#main').innerHTML = `<div class="card"><h2>Ops</h2><p>${esc(e.message)}</p><button class="btn" onclick="location.reload()">Tentar de novo</button></div>`; }
 }
 async function refreshBadges() {
-  try { const [n, c] = await Promise.all([api('/api/notifications'), api('/api/conversations')]);
+  try { const [n, c, w] = await Promise.all([api('/api/notifications'), api('/api/conversations'), api('/api/wallet').catch(() => null)]);
     const nb = $('#notif-badge'); nb.hidden = !n.unread; nb.textContent = n.unread;
     const unread = c.conversations.reduce((a, x) => a + x.unread, 0);
     const cb = $('#chat-badge'); cb.hidden = !unread; cb.textContent = unread;
-    try { const w = await api('/api/wallet');
-      $('#coins-balance').textContent = w.enabled || w.balance ? `${w.balance} moedas` : 'Moedas';
-      $('#btn-coins').hidden = !w.enabled && !w.balance; } catch {}
+    if (w) { $('#coins-balance').textContent = w.enabled || w.balance ? `${w.balance} moedas` : 'Moedas';
+      $('#btn-coins').hidden = !w.enabled && !w.balance; }
   } catch {}
 }
 
