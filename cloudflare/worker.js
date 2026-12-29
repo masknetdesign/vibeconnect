@@ -101,6 +101,7 @@ export default {
         return { id: row.user_id, displayName: row.display_name, bio: row.bio, city: row.city, state: row.state,
           language: row.language, interests: JSON.parse(row.interests || '[]'), availability: row.availability,
           visible: !!row.visible, discoveryOptIn: !!row.discovery_opt_in, avatar: row.avatar_data || null,
+          photos: (() => { try { const ph = JSON.parse(row.photos || '[]'); return Array.isArray(ph) && ph.length ? ph : (row.avatar_data ? [row.avatar_data] : []); } catch { return row.avatar_data ? [row.avatar_data] : []; } })(),
           online: !!(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) < 180000),
           liked, likesMe, mutual: liked && likesMe, favorite: fav,
           // chat/chamada liberados por curtida mútua OU saldo de moedas
@@ -388,18 +389,25 @@ export default {
         const cur = await profileOf(me.id);
         const interests = Array.isArray(body.interests) ? body.interests.map(s => String(s).slice(0, 30)).slice(0, 12) : JSON.parse(cur.interests);
         let avatar = cur.avatar_data;
-        if (body.avatar !== undefined) {
-          if (body.avatar === null || body.avatar === '') avatar = null;
-          else if (typeof body.avatar === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(body.avatar) && body.avatar.length < 700000) avatar = body.avatar;
+        let photos = cur.photos || null;
+        const validPhoto = v => typeof v === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(v) && v.length < 700000;
+        if (body.photos !== undefined) {
+          if (!Array.isArray(body.photos) || body.photos.length > 6 || !body.photos.every(validPhoto))
+            return err(400, 'Fotos inválidas: até 6 fotos PNG/JPG/WebP de até ~500 KB cada.');
+          photos = JSON.stringify(body.photos);
+          avatar = body.photos[0] || null;
+        } else if (body.avatar !== undefined) {
+          if (body.avatar === null || body.avatar === '') { avatar = null; photos = '[]'; }
+          else if (validPhoto(body.avatar)) { avatar = body.avatar; photos = JSON.stringify([body.avatar]); }
           else return err(400, 'Foto inválida: use PNG/JPG/WebP de até ~500 KB.');
         }
-        await run(`UPDATE profiles SET display_name=?,bio=?,city=?,state=?,language=?,interests=?,availability=?,visible=?,discovery_opt_in=?,avatar_data=?,updated_at=? WHERE user_id=?`,
+        await run(`UPDATE profiles SET display_name=?,bio=?,city=?,state=?,language=?,interests=?,availability=?,visible=?,discovery_opt_in=?,avatar_data=?,photos=?,updated_at=? WHERE user_id=?`,
           String(body.displayName || cur.display_name).slice(0, 60), String(body.bio ?? cur.bio).slice(0, 500),
           String(body.city ?? cur.city).slice(0, 60), String(body.state ?? cur.state).slice(0, 30),
           String(body.language || cur.language).slice(0, 20), JSON.stringify(interests),
           ['available', 'busy', 'away'].includes(body.availability) ? body.availability : cur.availability,
           body.visible === undefined ? cur.visible : (body.visible ? 1 : 0),
-          body.discoveryOptIn === undefined ? cur.discovery_opt_in : (body.discoveryOptIn ? 1 : 0), avatar, now(), me.id);
+          body.discoveryOptIn === undefined ? cur.discovery_opt_in : (body.discoveryOptIn ? 1 : 0), avatar, photos, now(), me.id);
         return json({ profile: await publicProfile(await profileOf(me.id), me.id) });
       }
       if (p === '/api/me/password' && m === 'POST') {
