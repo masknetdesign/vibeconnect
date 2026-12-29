@@ -161,7 +161,7 @@ function personCard(p) {
       <button class="btn" data-act="like" data-id="${p.id}">${icon('heart')}${p.liked ? 'Curtido' : 'Curtir'}</button>
       <button class="btn secondary" data-act="favorite" data-id="${p.id}">${icon('star')}${p.favorite ? 'Favorito' : 'Favoritar'}</button>
       ${!p.mutual ? `<button class="btn secondary" data-act="superlike" data-id="${p.id}">Super curtida · 10 moedas</button>` : ''}
-      ${p.mutual ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
+      ${(p.mutual || p.canContact) ? `<button class="btn secondary" data-act="chat" data-id="${p.id}">${icon('chat')}Chat</button>
       <button class="btn secondary" data-act="audio" data-id="${p.id}">${icon('phone')}Voz</button>
       <button class="btn secondary" data-act="video" data-id="${p.id}">${icon('video')}Vídeo</button>` : ''}
       <button class="btn secondary" data-act="more" data-id="${p.id}" data-name="${esc(p.displayName)}">•••</button>
@@ -239,9 +239,10 @@ async function viewChats() {
   });
 }
 async function openChatWith(person) {
-  const { conversations } = await api('/api/conversations');
-  const c = conversations.find(x => x.person.id === person.id);
-  if (c) openChat(c.id, person); else toast('Vocês precisam se curtir mutuamente primeiro.');
+  try {
+    const r = await api('/api/conversations', { method: 'POST', body: { to: person.id } });
+    openChat(r.conversationId, person);
+  } catch (e) { toast(e.message); }
 }
 async function openChat(convId, person) {
   state.conversation = convId;
