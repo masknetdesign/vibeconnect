@@ -109,7 +109,7 @@ export default {
 
       // ---------- MOEDAS / MERCADO PAGO ----------
       const COIN_PACKAGES = [
-        { id: 'p20', coins: 20, amountCents: 100, label: '20 moedas' },
+        { id: 'p50', coins: 50, amountCents: 490, label: '50 moedas' },
         { id: 'p150', coins: 150, amountCents: 1290, label: '150 moedas' },
         { id: 'p400', coins: 400, amountCents: 2990, label: '400 moedas' }];
       const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20 };
@@ -612,7 +612,7 @@ export default {
 
       // ---------- CARTEIRA ----------
       if (p === '/api/wallet' && m === 'GET') {
-        const ledger = await all('SELECT delta,kind,created_at FROM coin_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 30', me.id).catch(() => []);
+        const ledger = await all('SELECT delta,kind,ref,created_at FROM coin_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 30', me.id).catch(() => []);
         const perks = await all('SELECT kind,until FROM coin_perks WHERE user_id=? AND until>?', me.id, now()).catch(() => []);
         return json({ enabled: coinsEnabled(), balance: await coinBalance(me.id),
           packages: COIN_PACKAGES, costs: COIN_COSTS, ledger, perks });
