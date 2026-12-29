@@ -313,7 +313,7 @@ async function walletCardHtml() {
   </div>`;
 }
 
-function showPix(pix) {
+function showPix(pix, orderId) {
   modal(`<h2>Pagar com Pix</h2>
     ${pix.qrImage ? `<img alt="QR Code Pix" style="display:block;margin:12px auto;max-width:240px;width:100%" src="data:image/png;base64,${pix.qrImage}">` : ''}
     <p class="muted">Escaneie o QR Code ou copie o código abaixo. Vale por ${pix.expiresInMinutes} minutos. Assim que o Pix confirmar, as moedas entram na carteira automaticamente.</p>
@@ -327,7 +327,8 @@ function showPix(pix) {
   const iv = setInterval(async () => {
     if (++tries > 60 || !$('#pix-code')) return clearInterval(iv);
     try { const w = await api('/api/wallet');
-      if (w.ledger.some(l => l.kind === 'purchase' && Date.now() - Date.parse(l.created_at) < 35 * 60000)) {
+      // só confirma quando o crédito DESTE pedido entrar (ref = orderId)
+      if (w.ledger.some(l => l.kind === 'purchase' && l.ref === orderId)) {
         clearInterval(iv); closeModal(); toast(`Pagamento confirmado! Saldo: ${w.balance} moedas.`); show('profile'); } } catch {}
   }, 5000);
 }
@@ -335,7 +336,7 @@ function showPix(pix) {
 function bindWallet() {
   document.querySelectorAll('[data-buy]').forEach(b => b.onclick = async () => {
     try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buy, method: 'pix' } });
-      showPix(r.pix); } catch (e) { toast(e.message); } });
+      showPix(r.pix, r.orderId); } catch (e) { toast(e.message); } });
   $('#buy-card')?.addEventListener('click', () => {
     modal(`<h2>Pagar com cartão</h2><p class="muted">Escolha o pacote — o pagamento abre no Mercado Pago.</p>
       ${['p50|50 moedas · R$ 4,90', 'p150|150 moedas · R$ 12,90', 'p400|400 moedas · R$ 29,90'].map(x => {
