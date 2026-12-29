@@ -724,7 +724,7 @@ export default {
             notification_url: `${origin}/api/payments/mp/webhook`,
             back_urls: { success: `${origin}/?pagamento=ok`, failure: `${origin}/?pagamento=falhou`,
               pending: `${origin}/?pagamento=pendente` },
-            auto_return: 'approved',
+            auto_return: 'approved', statement_descriptor: 'VIBECONNECT',
             metadata: { user_id: me.id, package_id: pkg.id } }) });
         if (!ok || !data.init_point) {
           await run("UPDATE coin_orders SET status='failed',updated_at=? WHERE id=?", now(), orderId);
