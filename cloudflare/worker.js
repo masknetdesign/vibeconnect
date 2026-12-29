@@ -622,12 +622,14 @@ export default {
               payment_method_id: 'pix',
               external_reference: orderId,
               notification_url: `${origin}/api/payments/mp/webhook`,
-              date_of_expiration: new Date(Date.now() + 30 * 60000).toISOString(),
+              // MP exige offset explícito neste campo; 'Z' é recusado
+              date_of_expiration: new Date(Date.now() + 30 * 60000 - 3 * 3600e3).toISOString().replace('Z', '-03:00'),
               payer: { email: me.email } }) });
           const tx = data?.point_of_interaction?.transaction_data;
           if (!ok || !tx?.qr_code) {
             await run("UPDATE coin_orders SET status='failed',updated_at=? WHERE id=?", now(), orderId);
-            return err(502, 'Não foi possível gerar o Pix agora. Tente de novo.');
+            const detail = data?.message || data?.cause?.[0]?.description || data?.error || '';
+            return err(502, `Não foi possível gerar o Pix agora.${detail ? ' Mercado Pago: ' + String(detail).slice(0, 160) : ''}`);
           }
           await run('UPDATE coin_orders SET mp_payment_id=?,updated_at=? WHERE id=?', String(data.id), now(), orderId);
           return json({ orderId, pix: { qrCode: tx.qr_code, qrImage: tx.qr_code_base64 || null,
