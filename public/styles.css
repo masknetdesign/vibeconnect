@@ -183,3 +183,11 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--su
 .coins-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--accent);color:var(--accent);
   background:var(--accent-soft);border-radius:999px;padding:7px 12px;font:inherit;font-weight:700;font-size:14px;cursor:pointer}
 .coins-btn span[aria-hidden]{color:#C98A12}
+.thumbs{display:flex;gap:6px;margin:8px 0;flex-wrap:wrap}
+.thumb{width:44px;height:44px;padding:0;border:2px solid transparent;border-radius:10px;overflow:hidden;background:none;cursor:pointer}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb.on{border-color:var(--accent,#c2431b)}
+.thumbs.big .thumb-wrap{position:relative;width:76px;height:76px;border-radius:12px;overflow:hidden}
+.thumbs.big .thumb-wrap img{width:100%;height:100%;object-fit:cover;display:block}
+.thumbs.big .thumb-wrap small{position:absolute;left:4px;bottom:4px;background:rgba(0,0,0,.65);color:#fff;padding:1px 6px;border-radius:6px;font-size:11px}
+.thumb-x{position:absolute;top:2px;right:2px;width:22px;height:22px;border:0;border-radius:50%;background:rgba(0,0,0,.65);color:#fff;cursor:pointer;line-height:1}
