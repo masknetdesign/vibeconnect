@@ -612,6 +612,27 @@ export default {
         const orderId = uid(), origin = env.APP_URL || url.origin;
         await run('INSERT INTO coin_orders(id,user_id,package_id,coins,amount_cents,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
           orderId, me.id, pkg.id, pkg.coins, pkg.amountCents, 'pending', now(), now());
+        if (body.method === 'pix') {
+          // Pix direto pela API: QR/copia-e-cola dentro do app, sem checkout hospedado.
+          const { ok, data } = await mpFetch('/v1/payments', { method: 'POST',
+            headers: { 'x-idempotency-key': orderId },
+            body: JSON.stringify({
+              transaction_amount: pkg.amountCents / 100,
+              description: `VibeConnect — ${pkg.label}`,
+              payment_method_id: 'pix',
+              external_reference: orderId,
+              notification_url: `${origin}/api/payments/mp/webhook`,
+              date_of_expiration: new Date(Date.now() + 30 * 60000).toISOString(),
+              payer: { email: me.email } }) });
+          const tx = data?.point_of_interaction?.transaction_data;
+          if (!ok || !tx?.qr_code) {
+            await run("UPDATE coin_orders SET status='failed',updated_at=? WHERE id=?", now(), orderId);
+            return err(502, 'Não foi possível gerar o Pix agora. Tente de novo.');
+          }
+          await run('UPDATE coin_orders SET mp_payment_id=?,updated_at=? WHERE id=?', String(data.id), now(), orderId);
+          return json({ orderId, pix: { qrCode: tx.qr_code, qrImage: tx.qr_code_base64 || null,
+            ticketUrl: tx.ticket_url || null, expiresInMinutes: 30 } });
+        }
         const { ok, data } = await mpFetch('/checkout/preferences', { method: 'POST',
           headers: { 'x-idempotency-key': orderId },
           body: JSON.stringify({
