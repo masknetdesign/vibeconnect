@@ -522,7 +522,7 @@ export default {
         if (m !== 'POST') return err(405, 'Método não permitido');
         const transitions = { accept: { from: ['ringing'], to: 'accepted', who: 'callee' },
           reject: { from: ['ringing'], to: 'rejected', who: 'callee' },
-          cancel: { from: ['ringing'], to: 'cancelled', who: 'caller' },
+          cancel: { from: ['ringing', 'accepted', 'connecting', 'connected'], to: 'cancelled', who: 'caller' },
           end: { from: ['ringing', 'accepted', 'connecting', 'connected'], to: 'ended', who: 'any' } };
         const t = transitions[action];
         if (t.who === 'callee' && c.callee_id !== me.id) return err(403, 'Só quem recebe pode fazer isso.');
