@@ -1,1 +1,18 @@
-{"background_color": "#F6F0E7", "description": "Gente de verdade, conversa de verdade. Beta fechado para maiores de 18 anos.", "display": "standalone", "icons": [{"purpose": "any", "sizes": "any", "src": "/icon.svg", "type": "image/svg+xml"}], "lang": "pt-BR", "name": "VibeConnect", "short_name": "VibeConnect", "start_url": "/", "theme_color": "#F6F0E7"}
+{
+  "background_color": "#F6F0E7",
+  "description": "Gente de verdade, conversa de verdade. Para maiores de 18 anos.",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "any",
+      "src": "/icon.svg",
+      "type": "image/svg+xml"
+    }
+  ],
+  "lang": "pt-BR",
+  "name": "VibeConnect",
+  "short_name": "VibeConnect",
+  "start_url": "/",
+  "theme_color": "#F6F0E7"
+}
