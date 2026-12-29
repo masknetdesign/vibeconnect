@@ -540,7 +540,11 @@ class CallSession {
   }
   async hangup(action = 'end') {
     if (this.ended) return;
-    try { await this.sendSignal('bye', null); await api(`/api/calls/${this.call.id}/${action}`, { method: 'POST', body: {} }); } catch {}
+    // Encerra no servidor primeiro; o 'bye' é só aviso ao outro lado.
+    // (Antes, se o bye falhasse, o encerramento nunca acontecia e a
+    // próxima chamada batia em 409 'já está em chamada'.)
+    try { await api(`/api/calls/${this.call.id}/${action}`, { method: 'POST', body: {} }); } catch {}
+    try { await this.sendSignal('bye', null); } catch {}
     this.finish('Chamada encerrada');
   }
   finish(message) {
