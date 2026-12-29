@@ -109,7 +109,7 @@ export default {
 
       // ---------- MOEDAS / MERCADO PAGO ----------
       const COIN_PACKAGES = [
-        { id: 'p50', coins: 50, amountCents: 490, label: '50 moedas' },
+        { id: 'p20', coins: 20, amountCents: 100, label: '20 moedas' },
         { id: 'p150', coins: 150, amountCents: 1290, label: '150 moedas' },
         { id: 'p400', coins: 400, amountCents: 2990, label: '400 moedas' }];
       const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20 };
