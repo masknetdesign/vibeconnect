@@ -142,8 +142,36 @@ async function refreshBadges() {
     const nb = $('#notif-badge'); nb.hidden = !n.unread; nb.textContent = n.unread;
     const unread = c.conversations.reduce((a, x) => a + x.unread, 0);
     const cb = $('#chat-badge'); cb.hidden = !unread; cb.textContent = unread;
+    try { const w = await api('/api/wallet');
+      $('#coins-balance').textContent = w.enabled || w.balance ? `${w.balance} moedas` : 'Moedas';
+      $('#btn-coins').hidden = !w.enabled && !w.balance; } catch {}
   } catch {}
 }
+
+async function openBuyCoins() {
+  let w; try { w = await api('/api/wallet'); } catch (e) { return toast(e.message); }
+  if (!w.enabled) return toast('Loja de moedas em breve.');
+  const fmt = c => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  modal(`<h2>Comprar moedas</h2>
+    <p class="muted">Saldo atual: <strong>${w.balance} moedas</strong>. Com saldo, chat, voz e vídeo ficam liberados sem curtida mútua.</p>
+    <div class="wallet-packages">${w.packages.map(pkg =>
+      `<button class="btn secondary wallet-pack" data-buy-popup="${pkg.id}"><strong>${pkg.coins} moedas</strong><span>${fmt(pkg.amountCents)}</span></button>`).join('')}</div>
+    <p class="muted">Toque num pacote para pagar com Pix aqui mesmo, ou <button class="linklike" id="buy-card-popup">pagar com cartão</button>.</p>
+    <p class="muted">Pagamento via Mercado Pago. Moedas são para uso no app, sem saque.</p>
+    <button class="btn block" data-close>Fechar</button>`);
+  document.querySelectorAll('[data-buy-popup]').forEach(b => b.onclick = async () => {
+    try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buyPopup, method: 'pix' } });
+      showPix(r.pix, r.orderId); } catch (e) { toast(e.message); } });
+  $('#buy-card-popup').onclick = () => {
+    modal(`<h2>Pagar com cartão</h2><p class="muted">Escolha o pacote — o pagamento abre no Mercado Pago.</p>
+      ${w.packages.map(pkg => `<button class="btn secondary block" data-buy-card-popup="${pkg.id}">${pkg.coins} moedas · ${fmt(pkg.amountCents)}</button>`).join('')}
+      <button class="btn block" data-close>Cancelar</button>`);
+    document.querySelectorAll('[data-buy-card-popup]').forEach(b => b.onclick = async () => {
+      try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buyCardPopup } });
+        location.href = r.checkoutUrl; } catch (e) { toast(e.message); } });
+  };
+}
+$('#btn-coins').onclick = openBuyCoins;
 $('#btn-notifications').onclick = async () => {
   const { notifications } = await api('/api/notifications');
   modal(`<h2>Notificações</h2>${notifications.length ? notifications.map(n => `<div class="card"><strong>${esc(n.title)}</strong><p>${esc(n.body)}</p><small class="muted">${fmtTime(n.at)}${n.read ? '' : ' · nova'}</small></div>`).join('') : '<p class="empty">Nenhuma notificação ainda.</p>'}
@@ -187,8 +215,7 @@ function bindPersonActions(people, rerender) {
           <p>Para conversar com ${esc(p.displayName)} sem curtida mútua, você precisa de saldo de moedas na carteira. Com qualquer saldo, chat, voz e vídeo ficam liberados.</p>
           <button class="btn block" id="m-buy-coins">Comprar moedas</button>
           <button class="btn secondary block" data-close>Agora não</button>`);
-        $('#m-buy-coins').onclick = () => { closeModal(); show('profile');
-          setTimeout(() => document.querySelector('#wallet')?.scrollIntoView({ behavior: 'smooth' }), 350); };
+        $('#m-buy-coins').onclick = () => openBuyCoins();
       } else if (act === 'chat') openChatWith(p);
       else if (act === 'audio' || act === 'video') startCall(p, act);
       else if (act === 'more') modal(`<h2>${esc(p.displayName)}</h2>
@@ -309,6 +336,7 @@ async function walletCardHtml() {
   const perk = k => w.perks.find(x => x.kind === k);
   return `<div class="card" id="wallet"><h2>Carteira</h2>
     <p><strong>${w.balance} moedas</strong></p>
+    ${w.enabled ? '<button class="btn block" id="wallet-buy">Comprar moedas</button>' : ''}
     ${w.enabled ? `<div class="wallet-packages">${w.packages.map(pkg =>
       `<button class="btn secondary wallet-pack" data-buy="${pkg.id}"><strong>${pkg.coins} moedas</strong><span>${fmt(pkg.amountCents)}</span></button>`).join('')}</div>
     <p class="muted">Toque num pacote para pagar com Pix aqui mesmo, ou <button class="linklike" id="buy-card">pagar com cartão</button>.</p>
@@ -343,6 +371,7 @@ function showPix(pix, orderId) {
 }
 
 function bindWallet() {
+  $('#wallet-buy')?.addEventListener('click', openBuyCoins);
   document.querySelectorAll('[data-buy]').forEach(b => b.onclick = async () => {
     try { const r = await api('/api/wallet/checkout', { method: 'POST', body: { packageId: b.dataset.buy, method: 'pix' } });
       showPix(r.pix, r.orderId); } catch (e) { toast(e.message); } });
