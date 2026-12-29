@@ -300,11 +300,11 @@ async function walletCardHtml() {
   const perk = k => w.perks.find(x => x.kind === k);
   return `<div class="card" id="wallet"><h2>Carteira</h2>
     <p><strong>${w.balance} moedas</strong></p>
-    ${w.enabled ? `<div class="row wrap">${w.packages.map(pkg =>
-      `<button class="btn secondary" data-buy="${pkg.id}">${pkg.coins} moedas · ${fmt(pkg.amountCents)}</button>`).join('')}</div>
+    ${w.enabled ? `<div class="wallet-packages">${w.packages.map(pkg =>
+      `<button class="btn secondary wallet-pack" data-buy="${pkg.id}"><strong>${pkg.coins} moedas</strong><span>${fmt(pkg.amountCents)}</span></button>`).join('')}</div>
     <p class="muted">Toque num pacote para pagar com Pix aqui mesmo, ou <button class="linklike" id="buy-card">pagar com cartão</button>.</p>
     <p class="muted">Pagamento via Mercado Pago (Pix ou cartão). Moedas são para uso no app, sem saque.</p>
-    <div class="row wrap">
+    <div class="wallet-spend">
       <button class="btn secondary" data-spend="boost" ${perk('boost') ? 'disabled' : ''}>${perk('boost') ? 'Destaque ativo' : `Destacar perfil 24h · ${w.costs.boost} moedas`}</button>
       <button class="btn secondary" data-spend="reveal">${perk('reveal') ? 'Ver quem me curtiu' : `Ver quem me curtiu · ${w.costs.reveal} moedas`}</button>
     </div>` : '<p class="muted">Loja de moedas em breve.</p>'}
