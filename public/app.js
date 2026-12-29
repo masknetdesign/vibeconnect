@@ -488,6 +488,7 @@ class CallSession {
   async pollSignals() {
     if (this.ended) return;
     try { const { signals, call } = await api(`/api/calls/${this.call.id}/signals?after=${this.lastSeq}`);
+      this.call.status = call.status; // sem isso o cliente fica 'ringing' e desligar manda cancel recusado
       for (const s of signals) await this.onSignal({ ...s, callId: this.call.id });
       if (['accepted', 'connected'].includes(call.status) && this.outgoing) { stopRing(); if (this.pc.connectionState !== 'connected') this.setStatus('Aceita! Conectando…'); }
       if (['ended', 'rejected', 'cancelled', 'missed'].includes(call.status)) this.finish('Chamada encerrada');
@@ -543,8 +544,8 @@ class CallSession {
     // Encerra no servidor primeiro; o 'bye' é só aviso ao outro lado.
     // (Antes, se o bye falhasse, o encerramento nunca acontecia e a
     // próxima chamada batia em 409 'já está em chamada'.)
-    try { await api(`/api/calls/${this.call.id}/${action}`, { method: 'POST', body: {} }); } catch {}
     try { await this.sendSignal('bye', null); } catch {}
+    try { await api(`/api/calls/${this.call.id}/${action}`, { method: 'POST', body: {} }); } catch {}
     this.finish('Chamada encerrada');
   }
   finish(message) {
