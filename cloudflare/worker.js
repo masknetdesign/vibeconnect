@@ -164,6 +164,47 @@ export default {
         const data = await r.json().catch(() => ({}));
         return { ok: r.ok, status: r.status, data };
       }
+      async function applyMpStatus(order, paymentId, pay) {
+        if (pay.status === 'approved' && Math.round(Number(pay.transaction_amount) * 100) === order.amount_cents) {
+          const info = await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
+            uid(), order.user_id, order.coins, 'purchase', order.id, now());
+          await run("UPDATE coin_orders SET status='paid',mp_payment_id=?,paid_at=?,updated_at=? WHERE id=?",
+            paymentId, now(), now(), order.id);
+          if (info?.meta?.changes) await notify(order.user_id, 'coins', 'Moedas creditadas',
+            `${order.coins} moedas entraram na sua carteira.`, { orderId: order.id }).catch(() => {});
+          balanceCache.delete(order.user_id);
+          return true;
+        }
+        if (['refunded', 'charged_back', 'cancelled'].includes(pay.status) && order.status === 'paid') {
+          await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
+            uid(), order.user_id, -order.coins, 'refund', order.id, now());
+          await run('UPDATE coin_orders SET status=?,updated_at=? WHERE id=?', pay.status, now(), order.id);
+          balanceCache.delete(order.user_id);
+        }
+        return false;
+      }
+      async function fetchMpPay(paymentId, type) {
+        if (type === 'order' || String(paymentId).startsWith('ORD')) {
+          const { ok, data } = await mpFetch(`/v1/orders/${encodeURIComponent(paymentId)}`);
+          if (!ok) return null;
+          return { external_reference: data.external_reference, transaction_amount: Number(data.total_amount),
+            status: data.status === 'processed' ? 'approved' : data.status };
+        }
+        const { ok, data } = await mpFetch(`/v1/payments/${encodeURIComponent(paymentId)}`);
+        return ok ? data : null;
+      }
+      // Rede de segurança: se o webhook falhar, a carteira reconcilia pedidos pendentes na API do MP
+      async function reconcileOrders(userId) {
+        if (!env.MP_ACCESS_TOKEN) return;
+        const pend = await all(`SELECT * FROM coin_orders WHERE user_id=? AND status NOT IN ('paid','failed','refunded','charged_back','cancelled')
+          AND mp_payment_id IS NOT NULL AND created_at>? ORDER BY created_at DESC LIMIT 5`,
+          userId, new Date(Date.now() - 86400e3).toISOString()).catch(() => []);
+        for (const order of pend) {
+          const pay = await fetchMpPay(order.mp_payment_id).catch(() => null);
+          if (pay && String(pay.external_reference || '') === order.id)
+            await applyMpStatus(order, order.mp_payment_id, pay).catch(() => {});
+        }
+      }
       if (p === '/api/payments/mp/webhook' && m === 'POST') {
         // 1) assinatura HMAC do Mercado Pago (x-signature: ts=...,v1=...)
         if (env.MP_WEBHOOK_SECRET) {
@@ -179,39 +220,11 @@ export default {
         }
         const paymentId = String(body?.data?.id || '');
         if (!paymentId || !env.MP_ACCESS_TOKEN) return json({ ok: true });
-        // 2) nunca confiar no corpo: busca na API do MP (order ou payment)
-        let pay;
-        if (body?.type === 'order' || paymentId.startsWith('ORD')) {
-          const { ok, data } = await mpFetch(`/v1/orders/${encodeURIComponent(paymentId)}`);
-          if (!ok) return json({ ok: true });
-          pay = { external_reference: data.external_reference,
-            transaction_amount: Number(data.total_amount),
-            status: data.status === 'processed' ? 'approved'
-              : ['refunded', 'charged_back', 'cancelled', 'canceled'].includes(data.status) ? data.status
-              : data.status };
-        } else {
-          const { ok, data } = await mpFetch(`/v1/payments/${encodeURIComponent(paymentId)}`);
-          if (!ok) return json({ ok: true });
-          pay = data;
-        }
+        const pay = await fetchMpPay(paymentId, body?.type);
+        if (!pay) return json({ ok: true });
         const order = await first('SELECT * FROM coin_orders WHERE id=?', String(pay.external_reference || '')).catch(() => null);
         if (!order) return json({ ok: true });
-        if (pay.status === 'approved' && Math.round(Number(pay.transaction_amount) * 100) === order.amount_cents) {
-          // 3) crédito idempotente: (kind,ref) único no ledger
-          await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
-            uid(), order.user_id, order.coins, 'purchase', order.id, now());
-          await run("UPDATE coin_orders SET status='paid',mp_payment_id=?,paid_at=?,updated_at=? WHERE id=?",
-            paymentId, now(), now(), order.id);
-          await notify(order.user_id, 'coins', 'Moedas creditadas',
-            `${order.coins} moedas entraram na sua carteira.`, { orderId: order.id }).catch(() => {});
-        } else if (['refunded', 'charged_back', 'cancelled'].includes(pay.status) && order.status === 'paid') {
-          await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
-            uid(), order.user_id, -order.coins, 'refund', order.id, now());
-          await run('UPDATE coin_orders SET status=?,updated_at=? WHERE id=?', pay.status, now(), order.id);
-        } else {
-          await run('UPDATE coin_orders SET status=?,mp_payment_id=?,updated_at=? WHERE id=?',
-            String(pay.status || order.status), paymentId, now(), order.id);
-        }
+        await applyMpStatus(order, paymentId, pay);
         return json({ ok: true });
       }
       async function startSession(userId, status) {
@@ -677,6 +690,7 @@ export default {
 
       // ---------- CARTEIRA ----------
       if (p === '/api/wallet' && m === 'GET') {
+        await reconcileOrders(me.id).catch(() => {});
         const ledger = await all('SELECT delta,kind,ref,created_at FROM coin_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 30', me.id).catch(() => []);
         const perks = await all('SELECT kind,until FROM coin_perks WHERE user_id=? AND until>?', me.id, now()).catch(() => []);
         return json({ enabled: coinsEnabled(), balance: await coinBalance(me.id),
