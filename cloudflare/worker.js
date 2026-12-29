@@ -124,16 +124,24 @@ export default {
         return balanceCache.get(userId);
       };
       async function spendCoins(userId, cost, kind, ref) {
-        // débito atômico: só lança se o saldo cobre; ref único evita gasto duplo
-        const info = await run(`INSERT INTO coin_ledger(id,user_id,delta,kind,ref,created_at)
+        // débito atômico: só lança se o saldo cobre; (kind,ref) único evita gasto duplo.
+        // Concorrência: se outra requisição já debitou este ref, é sucesso, não falta de saldo.
+        const info = await run(`INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at)
           SELECT ?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(delta),0) FROM coin_ledger WHERE user_id=?)>=?`,
           uid(), userId, -cost, kind, ref, now(), userId, cost).catch(() => null);
-        if (info && info.meta && info.meta.changes) balanceCache.delete(userId);
-        return !!(info && info.meta && info.meta.changes);
+        if (info && info.meta && info.meta.changes) { balanceCache.delete(userId); return true; }
+        if (ref) {
+          const existing = await first('SELECT 1 x FROM coin_ledger WHERE kind=? AND ref=?', kind, ref).catch(() => null);
+          if (existing) return true;
+        }
+        return false;
       }
       async function billCall(c) {
         // cobra do chamador cada minuto iniciado após o aceite; saldo insuficiente encerra
         if (!c || !c.coin_rate || !c.answered_at || ['ended','rejected','missed','cancelled'].includes(c.status)) return c;
+        const fresh = await first('SELECT * FROM calls WHERE id=?', c.id).catch(() => null);
+        if (fresh) c = fresh;
+        if (['ended','rejected','missed','cancelled'].includes(c.status)) return c;
         const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(c.answered_at)) / 60000));
         let billed = c.billed_minutes || 0;
         while (billed < minutes) {
@@ -144,7 +152,7 @@ export default {
             return await first('SELECT * FROM calls WHERE id=?', c.id);
           }
           billed++;
-          await run('UPDATE calls SET billed_minutes=? WHERE id=?', billed, c.id).catch(() => {});
+          await run('UPDATE calls SET billed_minutes=? WHERE id=? AND billed_minutes<?', billed, c.id, billed).catch(() => {});
         }
         return { ...c, billed_minutes: billed };
       }
@@ -282,7 +290,8 @@ export default {
       if (p === '/api/config' && m === 'GET') {
         const me0 = await currentUser();
         const turn = me0 ? await turnIceServers(env) : { iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }], turnConfigured: false };
-        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, emailConfigured: Boolean(env.BREVO_API_KEY && env.EMAIL_FROM), emailKey: Boolean(env.BREVO_API_KEY), emailFrom: Boolean(env.EMAIL_FROM), coinsEnabled: coinsEnabled(), coinsSandbox: env.MP_SANDBOX === '1', ...turn });
+        return json({ termsVersion: TERMS_VERSION, inviteOnly: env.INVITE_ONLY === '1', turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, emailConfigured: Boolean(env.BREVO_API_KEY && env.EMAIL_FROM), emailKey: Boolean(env.BREVO_API_KEY), emailFrom: Boolean(env.EMAIL_FROM), coinsEnabled: coinsEnabled(), coinsSandbox: env.MP_SANDBOX === '1',
+          callBillingReady: !!(await first("SELECT 1 x FROM pragma_table_info('calls') WHERE name='coin_rate'").catch(() => null)), ...turn });
       }
       // ---------- AUTH ----------
       if (p === '/api/auth/register' && m === 'POST') {
