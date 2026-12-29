@@ -74,7 +74,7 @@ export default {
     try {
       const ip = request.headers.get('cf-connecting-ip') || 'local';
       if (rateLimited(ip + p.split('/')[2], p.includes('/auth/') ? 30 : 300)) return err(429, 'Muitas tentativas. Aguarde um minuto.');
-      if (m !== 'GET' && request.headers.get('x-vibeconnect') !== '1') return err(403, 'Requisição inválida.');
+      if (m !== 'GET' && p !== '/api/payments/mp/webhook' && request.headers.get('x-vibeconnect') !== '1') return err(403, 'Requisição inválida.');
       let body = {};
       if (m !== 'GET') {
         const text = await request.text();
@@ -106,6 +106,68 @@ export default {
       }
       const notify = (userId, type, title, text, data = {}) =>
         run('INSERT INTO notifications VALUES(?,?,?,?,?,?,NULL,?)', uid(), userId, type, title, text, JSON.stringify(data), now());
+
+      // ---------- MOEDAS / MERCADO PAGO ----------
+      const COIN_PACKAGES = [
+        { id: 'p50', coins: 50, amountCents: 490, label: '50 moedas' },
+        { id: 'p150', coins: 150, amountCents: 1290, label: '150 moedas' },
+        { id: 'p400', coins: 400, amountCents: 2990, label: '400 moedas' }];
+      const COIN_COSTS = { boost: 30, superlike: 10, reveal: 20 };
+      const coinsEnabled = () => env.COINS_ENABLED === '1' && !!env.MP_ACCESS_TOKEN;
+      const coinBalance = async userId =>
+        (await first('SELECT COALESCE(SUM(delta),0) n FROM coin_ledger WHERE user_id=?', userId).catch(() => null))?.n || 0;
+      async function spendCoins(userId, cost, kind, ref) {
+        // débito atômico: só lança se o saldo cobre; ref único evita gasto duplo
+        const info = await run(`INSERT INTO coin_ledger(id,user_id,delta,kind,ref,created_at)
+          SELECT ?,?,?,?,?,? WHERE (SELECT COALESCE(SUM(delta),0) FROM coin_ledger WHERE user_id=?)>=?`,
+          uid(), userId, -cost, kind, ref, now(), userId, cost).catch(() => null);
+        return !!(info && info.meta && info.meta.changes);
+      }
+      async function mpFetch(pathname, opts = {}) {
+        const base = env.MP_API_BASE || 'https://api.mercadopago.com';
+        const r = await fetch(base + pathname, { ...opts,
+          headers: { authorization: `Bearer ${env.MP_ACCESS_TOKEN}`, 'content-type': 'application/json', ...(opts.headers || {}) } });
+        const data = await r.json().catch(() => ({}));
+        return { ok: r.ok, status: r.status, data };
+      }
+      if (p === '/api/payments/mp/webhook' && m === 'POST') {
+        // 1) assinatura HMAC do Mercado Pago (x-signature: ts=...,v1=...)
+        if (env.MP_WEBHOOK_SECRET) {
+          const sig = request.headers.get('x-signature') || '';
+          const parts = Object.fromEntries(sig.split(',').map(x => x.trim().split('=')));
+          const dataId = String(body?.data?.id || url.searchParams.get('data.id') || '');
+          const manifest = `id:${dataId};request-id:${request.headers.get('x-request-id') || ''};ts:${parts.ts || ''};`;
+          const key = await crypto.subtle.importKey('raw', enc.encode(env.MP_WEBHOOK_SECRET),
+            { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+          const mac = await crypto.subtle.sign('HMAC', key, enc.encode(manifest));
+          const expected = [...new Uint8Array(mac)].map(x => x.toString(16).padStart(2, '0')).join('');
+          if (!parts.v1 || parts.v1 !== expected) return err(401, 'Assinatura inválida.');
+        }
+        const paymentId = String(body?.data?.id || '');
+        if (!paymentId || !env.MP_ACCESS_TOKEN) return json({ ok: true });
+        // 2) nunca confiar no corpo: busca o pagamento na API do MP
+        const { ok, data: pay } = await mpFetch(`/v1/payments/${encodeURIComponent(paymentId)}`);
+        if (!ok) return json({ ok: true });
+        const order = await first('SELECT * FROM coin_orders WHERE id=?', String(pay.external_reference || '')).catch(() => null);
+        if (!order) return json({ ok: true });
+        if (pay.status === 'approved' && Math.round(Number(pay.transaction_amount) * 100) === order.amount_cents) {
+          // 3) crédito idempotente: (kind,ref) único no ledger
+          await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
+            uid(), order.user_id, order.coins, 'purchase', order.id, now());
+          await run("UPDATE coin_orders SET status='paid',mp_payment_id=?,paid_at=?,updated_at=? WHERE id=?",
+            paymentId, now(), now(), order.id);
+          await notify(order.user_id, 'coins', 'Moedas creditadas',
+            `${order.coins} moedas entraram na sua carteira.`, { orderId: order.id }).catch(() => {});
+        } else if (['refunded', 'charged_back', 'cancelled'].includes(pay.status) && order.status === 'paid') {
+          await run('INSERT OR IGNORE INTO coin_ledger(id,user_id,delta,kind,ref,created_at) VALUES(?,?,?,?,?,?)',
+            uid(), order.user_id, -order.coins, 'refund', order.id, now());
+          await run('UPDATE coin_orders SET status=?,updated_at=? WHERE id=?', pay.status, now(), order.id);
+        } else {
+          await run('UPDATE coin_orders SET status=?,mp_payment_id=?,updated_at=? WHERE id=?',
+            String(pay.status || order.status), paymentId, now(), order.id);
+        }
+        return json({ ok: true });
+      }
       async function startSession(userId, status) {
         const token = [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, '0')).join('');
         await run('INSERT INTO sessions VALUES(?,?,?)', await sha256(token), userId,
@@ -324,7 +386,8 @@ export default {
         rows = rows.filter(r => (!q || (r.display_name + ' ' + r.bio + ' ' + r.city).toLowerCase().includes(q))
           && (!interest || JSON.parse(r.interests).some(i => i.toLowerCase().includes(interest)))
           && (!city || r.city.toLowerCase().includes(city)) && (!avail || r.availability === avail));
-        rows.sort((a, b) => JSON.parse(b.interests).filter(i => myInterests.includes(i.toLowerCase())).length
+        const boosted = new Set((await all("SELECT user_id FROM coin_perks WHERE kind='boost' AND until>?", now()).catch(() => [])).map(r => r.user_id));
+        rows.sort((a, b) => (boosted.has(b.user_id) - boosted.has(a.user_id)) || JSON.parse(b.interests).filter(i => myInterests.includes(i.toLowerCase())).length
           - JSON.parse(a.interests).filter(i => myInterests.includes(i.toLowerCase())).length);
         const people = [];
         for (const r of rows.slice((page - 1) * per, page * per)) people.push(await publicProfile(r, me.id));
@@ -533,6 +596,74 @@ export default {
           ended_at=CASE WHEN ? IN('rejected','cancelled','ended') THEN ? ELSE ended_at END,end_reason=? WHERE id=?`,
           t.to, t.to, now(), t.to, now(), action, cid);
         return json({ call: pubCall(await first('SELECT * FROM calls WHERE id=?', cid), me.id) });
+      }
+
+      // ---------- CARTEIRA ----------
+      if (p === '/api/wallet' && m === 'GET') {
+        const ledger = await all('SELECT delta,kind,created_at FROM coin_ledger WHERE user_id=? ORDER BY created_at DESC LIMIT 30', me.id).catch(() => []);
+        const perks = await all('SELECT kind,until FROM coin_perks WHERE user_id=? AND until>?', me.id, now()).catch(() => []);
+        return json({ enabled: coinsEnabled(), balance: await coinBalance(me.id),
+          packages: COIN_PACKAGES, costs: COIN_COSTS, ledger, perks });
+      }
+      if (p === '/api/wallet/checkout' && m === 'POST') {
+        if (!coinsEnabled()) return err(503, 'A loja de moedas ainda não está ativa.');
+        const pkg = COIN_PACKAGES.find(x => x.id === body.packageId);
+        if (!pkg) return err(400, 'Pacote inválido.');
+        const orderId = uid(), origin = env.APP_URL || url.origin;
+        await run('INSERT INTO coin_orders(id,user_id,package_id,coins,amount_cents,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+          orderId, me.id, pkg.id, pkg.coins, pkg.amountCents, 'pending', now(), now());
+        const { ok, data } = await mpFetch('/checkout/preferences', { method: 'POST',
+          headers: { 'x-idempotency-key': orderId },
+          body: JSON.stringify({
+            items: [{ id: pkg.id, title: `VibeConnect — ${pkg.label}`, quantity: 1,
+              unit_price: pkg.amountCents / 100, currency_id: 'BRL' }],
+            external_reference: orderId,
+            notification_url: `${origin}/api/payments/mp/webhook`,
+            back_urls: { success: `${origin}/?pagamento=ok`, failure: `${origin}/?pagamento=falhou`,
+              pending: `${origin}/?pagamento=pendente` },
+            auto_return: 'approved',
+            metadata: { user_id: me.id, package_id: pkg.id } }) });
+        if (!ok || !data.init_point) {
+          await run("UPDATE coin_orders SET status='failed',updated_at=? WHERE id=?", now(), orderId);
+          return err(502, 'Não foi possível abrir o checkout agora. Tente de novo.');
+        }
+        await run('UPDATE coin_orders SET mp_preference_id=?,updated_at=? WHERE id=?', data.id || null, now(), orderId);
+        return json({ orderId, checkoutUrl: data.sandbox_init_point && env.MP_SANDBOX === '1' ? data.sandbox_init_point : data.init_point });
+      }
+      if (p === '/api/wallet/spend' && m === 'POST') {
+        if (!coinsEnabled()) return err(503, 'A loja de moedas ainda não está ativa.');
+        const kind = String(body.kind || '');
+        if (!COIN_COSTS[kind]) return err(400, 'Item inválido.');
+        if (kind === 'superlike') {
+          const target = String(body.targetId || '');
+          if (!target || target === me.id || !(await profileOf(target))) return err(404, 'Pessoa não encontrada.');
+          if (await blockedEither(me.id, target)) return err(403, 'Interação indisponível (bloqueio ativo).');
+          const ref = `super:${me.id}:${target}:${new Date().toISOString().slice(0, 10)}`;
+          if (!(await spendCoins(me.id, COIN_COSTS.superlike, 'superlike', ref)))
+            return err(402, 'Saldo insuficiente ou super curtida já enviada hoje para essa pessoa.');
+          await run('INSERT OR IGNORE INTO likes VALUES(?,?,?)', me.id, target, now());
+          await run('INSERT OR REPLACE INTO super_likes VALUES(?,?,?)', me.id, target, now());
+          await notify(target, 'superlike', 'Você recebeu uma super curtida',
+            `${(await profileOf(me.id)).display_name} te mandou uma super curtida.`, { userId: me.id });
+          return json({ ok: true, balance: await coinBalance(me.id), mutual: await mutual(me.id, target) });
+        }
+        const until = new Date(Date.now() + 24 * 3600e3).toISOString();
+        const ref = `${kind}:${me.id}:${until.slice(0, 13)}`;
+        if (!(await spendCoins(me.id, COIN_COSTS[kind], kind, ref)))
+          return err(402, 'Saldo insuficiente. Compre moedas para continuar.');
+        await run('INSERT OR REPLACE INTO coin_perks VALUES(?,?,?)', me.id, kind, until);
+        return json({ ok: true, balance: await coinBalance(me.id), until });
+      }
+      if (p === '/api/wallet/likes-me' && m === 'GET') {
+        const perk = await first("SELECT until FROM coin_perks WHERE user_id=? AND kind='reveal' AND until>?", me.id, now()).catch(() => null);
+        if (!perk) return err(402, 'Ative "ver quem te curtiu" com moedas para revelar.');
+        const rows = await all(`SELECT p.*,u.last_seen_at FROM likes l JOIN profiles p ON p.user_id=l.from_id
+          JOIN users u ON u.id=p.user_id WHERE l.to_id=? AND u.status='active'
+          AND NOT EXISTS(SELECT 1 FROM blocks b WHERE (b.from_id=? AND b.to_id=l.from_id) OR (b.from_id=l.from_id AND b.to_id=?))
+          ORDER BY l.created_at DESC LIMIT 50`, me.id, me.id, me.id);
+        const people = [];
+        for (const r of rows) people.push(await publicProfile(r, me.id));
+        return json({ people, until: perk.until });
       }
       // ---------- NOTIFICATIONS ----------
       if (p === '/api/notifications' && m === 'GET') {
