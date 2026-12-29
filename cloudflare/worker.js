@@ -102,7 +102,9 @@ export default {
           language: row.language, interests: JSON.parse(row.interests || '[]'), availability: row.availability,
           visible: !!row.visible, discoveryOptIn: !!row.discovery_opt_in, avatar: row.avatar_data || null,
           online: !!(row.last_seen_at && Date.now() - Date.parse(row.last_seen_at) < 180000),
-          liked, likesMe, mutual: liked && likesMe, favorite: fav };
+          liked, likesMe, mutual: liked && likesMe, favorite: fav,
+          // chat/chamada liberados por curtida mútua OU saldo de moedas
+          canContact: (liked && likesMe) || (viewerId ? (await coinBalance(viewerId)) > 0 : false) };
       }
       const notify = (userId, type, title, text, data = {}) =>
         run('INSERT INTO notifications VALUES(?,?,?,?,?,?,NULL,?)', uid(), userId, type, title, text, JSON.stringify(data), now());
@@ -468,6 +470,15 @@ export default {
         return json({ connections, favorites, blocked });
       }
       // ---------- CHAT ----------
+      if (p === '/api/conversations' && m === 'POST') {
+        const target = String(body.to || '');
+        if (!(await profileOf(target)) || target === me.id) return err(404, 'Pessoa não encontrada.');
+        if (await blockedEither(me.id, target)) return err(403, 'Conversa indisponível (bloqueio ativo).');
+        if (!(await mutual(me.id, target)) && (await coinBalance(me.id)) <= 0)
+          return err(403, 'Curta mutuamente ou tenha saldo de moedas para conversar.');
+        const c = await convFor(me.id, target, true);
+        return json({ conversationId: c.id });
+      }
       if (p === '/api/conversations' && m === 'GET') {
         const rows = await all('SELECT * FROM conversations WHERE user_low=? OR user_high=? ORDER BY COALESCE(last_message_at,created_at) DESC', me.id, me.id);
         const conversations = [];
@@ -530,7 +541,8 @@ export default {
         const target = String(body.to || ''), kind = body.kind === 'video' ? 'video' : 'audio';
         if (!(await profileOf(target)) || target === me.id) return err(404, 'Pessoa não encontrada.');
         if (await blockedEither(me.id, target)) return err(403, 'Chamada indisponível (bloqueio ativo).');
-        if (!(await mutual(me.id, target))) return err(403, 'Vocês precisam se curtir mutuamente antes de chamar.');
+        if (!(await mutual(me.id, target)) && (await coinBalance(me.id)) <= 0)
+          return err(403, 'Curta mutuamente ou tenha saldo de moedas para chamar.');
         const busy = await first(`SELECT 1 x FROM calls WHERE status IN('ringing','accepted','connecting','connected')
           AND (caller_id IN(?,?) OR callee_id IN(?,?))`, me.id, target, me.id, target);
         if (busy) return err(409, 'Um de vocês já está em chamada.');
