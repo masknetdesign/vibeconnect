@@ -119,6 +119,10 @@ export default {
         createdAt: c.created_at, answeredAt: c.answered_at, endedAt: c.ended_at, endReason: c.end_reason });
       async function expireCalls() {
         await run("UPDATE calls SET status='missed',ended_at=?,end_reason='expired' WHERE status='ringing' AND expires_at<?", now(), now());
+        const stale = new Date(Date.now() - 90000).toISOString();
+        await run(`UPDATE calls SET status='ended',ended_at=?,end_reason='stale'
+          WHERE status IN('accepted','connecting','connected')
+          AND COALESCE(last_activity_at,created_at)<?`, now(), stale).catch(() => {});
       }
       // --- abertura pública protegida ---
       const ipHash = () => sha256('ip:' + ip);
@@ -457,8 +461,10 @@ export default {
         if (busy) return err(409, 'Um de vocês já está em chamada.');
         const call = { id: uid(), caller_id: me.id, callee_id: target, kind, status: 'ringing', generation: 1,
           created_at: now(), expires_at: new Date(Date.now() + 45000).toISOString() };
-        await run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)',
-          call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at);
+        await run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?)',
+          call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at, call.created_at).catch(async () =>
+          run('INSERT INTO calls(id,caller_id,callee_id,kind,status,generation,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)',
+            call.id, me.id, target, kind, 'ringing', 1, call.created_at, call.expires_at));
         await notify(target, 'call', 'Chamada recebida',
           `${(await profileOf(me.id)).display_name} está te chamando (${kind === 'video' ? 'vídeo' : 'voz'}).`, { callId: call.id });
         return json({ call: pubCall(call, me.id) }, 201);
@@ -490,6 +496,7 @@ export default {
         if (!c) return err(404, 'Chamada não encontrada.');
         const other = c.caller_id === me.id ? c.callee_id : c.caller_id;
         if (action === 'signals' && m === 'GET') {
+          await run('UPDATE calls SET last_activity_at=? WHERE id=?', now(), cid).catch(() => {});
           const after = Number(url.searchParams.get('after') || 0);
           const rows = await all('SELECT * FROM call_signals WHERE call_id=? AND sender_id<>? AND id>? ORDER BY id LIMIT 100', cid, me.id, after);
           return json({ call: pubCall(c, me.id),
